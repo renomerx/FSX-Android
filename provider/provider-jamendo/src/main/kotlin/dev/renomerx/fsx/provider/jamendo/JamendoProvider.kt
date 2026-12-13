@@ -2,20 +2,14 @@
  * Copyright (C) 2024 Renomerx
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Jamendo Provider — lawful open music streaming and download.
- *
- * Jamendo API: https://developer.jamendo.com/v3.0
- *
- * LEGAL BASIS:
- *   Jamendo hosts Creative Commons licensed music.
- *   Downloads are only offered when audiodownload_allowed == 1 and HTTPS URL is valid.
- *   Attribution to artist and Jamendo is required (included in RemoteTrack.attribution).
+ * Jamendo Provider — optional lawful Creative Commons streaming and download source.
  */
 package dev.renomerx.fsx.provider.jamendo
 
 import dev.renomerx.fsx.core.common.result.ErrorCode
 import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.common.result.runCatchingFsx
+import dev.renomerx.fsx.core.provider.AudioFormatOption
 import dev.renomerx.fsx.core.provider.AudioQuality
 import dev.renomerx.fsx.core.provider.AudioSourceProvider
 import dev.renomerx.fsx.core.provider.ExternalTrackIdentifier
@@ -46,19 +40,34 @@ import javax.inject.Singleton
 
 @Singleton
 class JamendoProvider internal constructor(
-    private val clientId: String,
+    initialClientIdProvider: () -> String,
     private val client: HttpClient,
 ) : AudioSourceProvider, Closeable {
 
+    @Volatile
+    private var clientIdProvider: () -> String = initialClientIdProvider
+
     @Inject
     constructor() : this(
-        clientId = DEFAULT_DEMO_CLIENT_ID,
+        initialClientIdProvider = { DEFAULT_DEMO_CLIENT_ID },
         client = createDefaultClient(),
     )
 
+    constructor(clientId: String, client: HttpClient = createDefaultClient()) : this(
+        initialClientIdProvider = { clientId },
+        client = client,
+    )
+
+    fun setClientIdProvider(provider: () -> String) {
+        clientIdProvider = provider
+    }
+
+    private fun activeClientId(): String =
+        clientIdProvider().trim().ifBlank { DEFAULT_DEMO_CLIENT_ID }
+
     override val providerType     = ProviderType.JAMENDO
     override val displayName      = "Jamendo"
-    override val isConfigured: Boolean get() = clientId.isNotBlank()
+    override val isConfigured: Boolean get() = activeClientId().isNotBlank()
     override val supportsSearch   = true
     override val supportsStream   = true
     override val supportsDownload = true
@@ -68,14 +77,14 @@ class JamendoProvider internal constructor(
             ProviderCapability.SEARCH_TRACKS,
             ProviderCapability.STREAM,
             ProviderCapability.DOWNLOAD,
+            ProviderCapability.ARTWORK_RETRIEVAL,
         ),
         requiresAuthentication = false,
         requiresUserAuthorization = false,
-        notes = "Creative Commons catalog; downloads permitted only when audiodownload_allowed == 1.",
+        notes = "Optional Creative Commons catalog; configure your own Jamendo client_id in Settings if demo quota is exceeded.",
     )
 
     companion object {
-        // Jamendo demo client_id — optional provider only, not hardcoded as a permanent default
         private const val DEFAULT_DEMO_CLIENT_ID = "b6747d04"
         private const val BASE_URL   = "https://api.jamendo.com/v3.0"
         private const val ATTRIBUTION = "Music provided by Jamendo (jamendo.com) under Creative Commons license."
@@ -103,38 +112,48 @@ class JamendoProvider internal constructor(
         if (trimmed.isEmpty()) {
             return FsxResult.Success(RemoteSearchResults(provider = ProviderType.JAMENDO, query = query))
         }
-        if (!isConfigured) {
+        val cid = activeClientId()
+        if (cid.isBlank()) {
             return FsxResult.Error("Jamendo client_id not configured", code = ErrorCode.PROVIDER_UNAVAILABLE)
         }
         return safeCall {
             Timber.d("Jamendo search: '$trimmed' offset=$offset limit=$limit")
             val httpResponse = client.get("/tracks") {
-                parameter("client_id",   clientId)
-                parameter("format",      "jsonpretty")
-                parameter("search",      trimmed)
-                parameter("include",     "musicinfo")
-                parameter("imagesize",   "500")
+                parameter("client_id", cid)
+                parameter("format", "jsonpretty")
+                parameter("search", trimmed)
+                parameter("include", "musicinfo")
+                parameter("imagesize", "500")
                 parameter("audioformat", "mp32")
-                parameter("limit",       limit.coerceIn(1, 50))
-                parameter("offset",      offset.coerceAtLeast(0))
-                parameter("order",       "relevance")
+                parameter("limit", limit.coerceIn(1, 50))
+                parameter("offset", offset.coerceAtLeast(0))
+                parameter("order", "relevance")
             }
             val response = parseResponse(httpResponse)
+            val warning = response.headers.warnings.trim().takeIf { it.isNotBlank() }
+            if (warning != null && response.results.isEmpty() && warning.contains("usage limits", ignoreCase = true)) {
+                throw JamendoApiException(
+                    "Jamendo demo client quota exceeded. Add your free Jamendo client_id in Provider Settings.",
+                    ErrorCode.RATE_LIMITED,
+                )
+            }
             val tracks = response.results.map { it.toRemoteTrack() }
             Timber.d("Jamendo: found ${tracks.size} tracks")
 
             RemoteSearchResults(
-                tracks     = tracks,
-                provider   = ProviderType.JAMENDO,
-                query      = trimmed,
-                hasMore    = tracks.size == limit,
+                tracks = tracks,
+                provider = ProviderType.JAMENDO,
+                query = trimmed,
+                hasMore = tracks.size == limit,
                 nextOffset = offset + limit,
+                warningMessage = warning,
             )
         }
     }
 
     override suspend fun resolveTrack(trackId: String): FsxResult<RemoteTrack> {
-        if (!isConfigured) {
+        val cid = activeClientId()
+        if (cid.isBlank()) {
             return FsxResult.Error("Jamendo client_id not configured", code = ErrorCode.PROVIDER_UNAVAILABLE)
         }
         val cleanId = trackId.trim()
@@ -143,11 +162,11 @@ class JamendoProvider internal constructor(
         }
         return safeCall {
             val httpResponse = client.get("/tracks") {
-                parameter("client_id",   clientId)
-                parameter("id",          cleanId)
-                parameter("format",      "jsonpretty")
-                parameter("include",     "musicinfo")
-                parameter("imagesize",   "500")
+                parameter("client_id", cid)
+                parameter("id", cleanId)
+                parameter("format", "jsonpretty")
+                parameter("include", "musicinfo")
+                parameter("imagesize", "500")
                 parameter("audioformat", "mp32")
             }
             val response = parseResponse(httpResponse)
@@ -225,7 +244,7 @@ class JamendoProvider internal constructor(
                 22 -> ErrorCode.RATE_LIMITED
                 else -> ErrorCode.PROVIDER_UNAVAILABLE
             }
-            throw JamendoApiException("Jamendo API error code ${body.headers.code}", mapped)
+            throw JamendoApiException("Jamendo API error code ${body.headers.code}: ${body.headers.error_message}", mapped)
         }
         return body
     }
@@ -236,25 +255,31 @@ class JamendoProvider internal constructor(
             audiodownload.takeIf { it.startsWith("https://", ignoreCase = true) }
         } else null
 
+        val formats = if (safeDownload != null) {
+            listOf(AudioFormatOption(format = "mp3", quality = AudioQuality.MEDIUM, downloadUrl = safeDownload))
+        } else emptyList()
+
         return RemoteTrack(
-            id          = id,
-            title       = name,
-            artist      = artist_name,
-            album       = album_name.ifBlank { null },
+            id = id,
+            title = name,
+            artist = artist_name,
+            album = album_name.ifBlank { null },
             albumArtist = artist_name,
-            artworkUrl  = image.ifBlank { album_image }.ifBlank { null }?.replace("http://", "https://"),
-            duration    = duration?.let { it * 1000L },
-            year        = releasedate?.take(4)?.toIntOrNull(),
-            genre       = musicinfo?.tags?.genres?.firstOrNull(),
-            isrc        = null,
+            artworkUrl = image.ifBlank { album_image }.ifBlank { null }?.replace("http://", "https://"),
+            duration = duration?.let { it * 1000L },
+            year = releasedate?.take(4)?.toIntOrNull(),
+            releaseDate = releasedate?.take(10),
+            genre = musicinfo?.tags?.genres?.firstOrNull(),
+            isrc = null,
             externalUrl = shareurl.ifBlank { null }?.replace("http://", "https://"),
-            provider    = ProviderType.JAMENDO,
-            canStream   = safeStream != null,
+            provider = ProviderType.JAMENDO,
+            canStream = safeStream != null,
             canDownload = safeDownload != null,
-            streamUrl   = safeStream,
+            streamUrl = safeStream,
             downloadUrl = safeDownload,
-            quality     = AudioQuality.MEDIUM,
-            fileFormat  = "mp3",
+            quality = AudioQuality.MEDIUM,
+            fileFormat = "mp3",
+            availableFormats = formats,
             attribution = "\"$name\" by $artist_name — $ATTRIBUTION",
         )
     }
@@ -269,8 +294,6 @@ private class JamendoApiException(
     val code: ErrorCode,
 ) : Exception(message)
 
-// ── Jamendo API response models ────────────────────────────────────
-
 @Serializable
 data class JamendoTracksResponse(
     val headers: JamendoHeaders = JamendoHeaders(),
@@ -280,27 +303,29 @@ data class JamendoTracksResponse(
 @Serializable
 data class JamendoHeaders(
     val status: String = "",
-    val code  : Int    = 0,
+    val code: Int = 0,
+    val error_message: String = "",
+    val warnings: String = "",
     val results_count: Int = 0,
 )
 
 @Serializable
 data class JamendoTrack(
-    val id                   : String  = "",
-    val name                 : String  = "",
-    val duration             : Int?    = null,
-    val artist_id            : String  = "",
-    val artist_name          : String  = "",
-    val album_id             : String  = "",
-    val album_name           : String  = "",
-    val releasedate          : String? = null,
-    val album_image          : String  = "",
-    val image                : String  = "",
-    val audio                : String  = "",
-    val audiodownload        : String  = "",
-    val audiodownload_allowed: Int     = 0,
-    val shareurl             : String  = "",
-    val musicinfo            : JamendoMusicInfo? = null,
+    val id: String = "",
+    val name: String = "",
+    val duration: Int? = null,
+    val artist_id: String = "",
+    val artist_name: String = "",
+    val album_id: String = "",
+    val album_name: String = "",
+    val releasedate: String? = null,
+    val album_image: String = "",
+    val image: String = "",
+    val audio: String = "",
+    val audiodownload: String = "",
+    val audiodownload_allowed: Int = 0,
+    val shareurl: String = "",
+    val musicinfo: JamendoMusicInfo? = null,
 )
 
 @Serializable
@@ -310,6 +335,6 @@ data class JamendoMusicInfo(
 
 @Serializable
 data class JamendoTags(
-    val genres : List<String> = emptyList(),
+    val genres: List<String> = emptyList(),
     val vartags: List<String> = emptyList(),
 )
