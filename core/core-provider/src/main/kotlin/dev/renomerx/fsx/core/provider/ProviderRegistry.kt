@@ -14,23 +14,29 @@ data class ProviderStatusEntry(
     val availability: ProviderAvailability,
     val health: ProviderHealth,
     val capabilities: Set<ProviderCapability>,
+    val isPreferred: Boolean = false,
 )
 
 /**
- * Central registry managing provider registration, priority ordering,
+ * Central registry managing provider registration, configurable priority ordering,
+ * preferred-provider selection (with SpotiDown prioritized as the preferred candidate),
  * manual enable/disable flags, capability routing, and transient health/rate-limit state.
  */
 class ProviderRegistry(
     providers: List<MusicProvider>,
     initialPriorityOrder: List<ProviderType> = DEFAULT_PRIORITY_ORDER,
     disabledProviders: Set<ProviderType> = emptySet(),
+    initialPreferredProvider: ProviderType = ProviderType.SPOTIDOWN,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     companion object {
         val DEFAULT_PRIORITY_ORDER = listOf(
-            ProviderType.JAMENDO,
-            ProviderType.SPOTIFY,
             ProviderType.SPOTIDOWN,
+            ProviderType.SPOTIFY,
+            ProviderType.ARCHIVE_ORG,
+            ProviderType.JAMENDO,
+            ProviderType.ITUNES,
+            ProviderType.DIRECT_URL,
             ProviderType.SOUNDCLOUD,
             ProviderType.LOCAL,
         )
@@ -40,6 +46,7 @@ class ProviderRegistry(
 
     private val providersByType = providers.associateBy { it.providerType }
     private var priorityOrder: List<ProviderType> = initialPriorityOrder
+    private var preferredProvider: ProviderType = initialPreferredProvider
     private val disabled: MutableSet<ProviderType> = disabledProviders.toMutableSet()
     private val healthMap: MutableMap<ProviderType, ProviderHealth> = mutableMapOf()
 
@@ -55,6 +62,16 @@ class ProviderRegistry(
     fun setPriorityOrder(order: List<ProviderType>) {
         priorityOrder = order.distinct()
     }
+
+    @Synchronized
+    fun setPreferredProvider(type: ProviderType) {
+        preferredProvider = type
+        val rest = priorityOrder.filterNot { it == type }
+        priorityOrder = listOf(type) + rest
+    }
+
+    @Synchronized
+    fun getPreferredProvider(): ProviderType = preferredProvider
 
     fun getProvider(type: ProviderType): MusicProvider? = providersByType[type]
 
@@ -81,6 +98,7 @@ class ProviderRegistry(
         val cooldownMs = when {
             errorCode == ErrorCode.RATE_LIMITED && retryAfterSeconds != null -> retryAfterSeconds * 1_000L
             errorCode == ErrorCode.RATE_LIMITED -> 30_000L
+            errorCode == ErrorCode.CHALLENGE_REQUIRED -> 0L // Keep diagnostic state immediate without masking
             previous.consecutiveFailures + 1 >= MAX_CONSECUTIVE_FAILURES -> FAILURE_COOLDOWN_MS
             else -> 0L
         }
@@ -89,6 +107,7 @@ class ProviderRegistry(
             lastFailureAtMs = now,
             rateLimitedUntilMs = if (cooldownMs > 0L) now + cooldownMs else previous.rateLimitedUntilMs,
             lastError = message,
+            lastErrorCode = errorCode,
         )
     }
 
@@ -140,16 +159,27 @@ class ProviderRegistry(
         }
     }
 
-    suspend fun resolveLinkProviders(): List<AudioSourceProvider> {
+    suspend fun resolveLinkProviders(filter: List<ProviderType> = emptyList()): List<AudioSourceProvider> {
         return orderedProviders()
             .filterIsInstance<AudioSourceProvider>()
             .filter { provider ->
-                provider.capabilities.supports(ProviderCapability.LINK_RESOLUTION) &&
+                (filter.isEmpty() || provider.providerType in filter) &&
+                    provider.capabilities.supports(ProviderCapability.LINK_RESOLUTION) &&
+                    getAvailability(provider.providerType).isUsable
+            }
+    }
+
+    suspend fun resolveEnrichmentProviders(): List<AudioSourceProvider> {
+        return orderedProviders()
+            .filterIsInstance<AudioSourceProvider>()
+            .filter { provider ->
+                provider.capabilities.supports(ProviderCapability.METADATA_ENRICHMENT) &&
                     getAvailability(provider.providerType).isUsable
             }
     }
 
     suspend fun statusSnapshot(): List<ProviderStatusEntry> {
+        val preferred = getPreferredProvider()
         return orderedProviders().mapIndexed { index, provider ->
             val caps = if (provider is AudioSourceProvider) {
                 provider.capabilities.capabilities
@@ -168,6 +198,7 @@ class ProviderRegistry(
                 availability = getAvailability(provider.providerType),
                 health = getHealth(provider.providerType),
                 capabilities = caps,
+                isPreferred = provider.providerType == preferred,
             )
         }
     }

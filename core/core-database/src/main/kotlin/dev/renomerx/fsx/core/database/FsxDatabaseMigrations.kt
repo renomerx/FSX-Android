@@ -71,8 +71,39 @@ object FsxDatabaseMigrations {
         }
     }
 
+    val MIGRATION_3_4 = object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            // Songs: ISRC, content SHA-256 duplicate fingerprint, recording version
+            db.execSQL("ALTER TABLE `songs` ADD COLUMN `isrc` TEXT")
+            db.execSQL("ALTER TABLE `songs` ADD COLUMN `content_sha256` TEXT")
+            db.execSQL("ALTER TABLE `songs` ADD COLUMN `recording_version` TEXT")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_isrc` ON `songs` (`isrc`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_content_sha256` ON `songs` (`content_sha256`)")
+
+            // Download jobs: canonical metadata, provenance, resume/pause, checkpoints
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `album_artist` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `track_number` INTEGER")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `disc_number` INTEGER")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `release_year` INTEGER")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `release_date` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `genre` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `duration_ms` INTEGER")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `isrc` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `recording_version` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `content_sha256` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `metadata_incomplete` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `metadata_provenance` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `can_resume` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `retry_after_ms` INTEGER")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `correlation_id` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `publication_checkpoint` TEXT")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_download_jobs_content_sha256` ON `download_jobs` (`content_sha256`)")
+        }
+    }
+
     val ALL_MIGRATIONS: Array<Migration> = arrayOf(
         MIGRATION_1_2,
         MIGRATION_2_3,
+        MIGRATION_3_4,
     )
 }

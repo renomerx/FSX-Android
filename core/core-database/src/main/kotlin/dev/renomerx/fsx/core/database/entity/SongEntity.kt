@@ -27,6 +27,8 @@ import androidx.room.PrimaryKey
         Index("content_uri"),
         Index("file_path"),
         Index("is_available"),
+        Index("isrc"),
+        Index("content_sha256"),
     ]
 )
 data class SongEntity(
@@ -166,4 +168,12 @@ data class SongEntity(
 
     @ColumnInfo(name = "source_track_id")
     val sourceTrackId: String? = null,
+
+    val isrc: String? = null,
+
+    @ColumnInfo(name = "content_sha256")
+    val contentSha256: String? = null,
+
+    @ColumnInfo(name = "recording_version")
+    val recordingVersion: String? = null,
 )

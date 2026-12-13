@@ -25,6 +25,8 @@ sealed interface FsxResult<out T> {
         val message: String,
         val cause: Throwable? = null,
         val code: ErrorCode = ErrorCode.UNKNOWN,
+        val retryAfterSeconds: Long? = null,
+        val correlationId: String? = null,
     ) : FsxResult<Nothing> {
         fun userMessage(): String = code.toUserMessage(message)
         val isRetryable: Boolean get() = code.isRetryable
@@ -71,11 +73,21 @@ enum class ErrorCode {
     RATE_LIMITED,
     INSUFFICIENT_STORAGE,
     INVALID_URL,
-    CORRUPT_MEDIA;
+    CORRUPT_MEDIA,
+    INVALID_QUERY,
+    INVALID_LINK,
+    UNCERTAIN_MATCH,
+    CHALLENGE_REQUIRED,
+    NO_AUDIO_AVAILABLE,
+    EXPIRED_URL,
+    METADATA_FAILED,
+    INVALID_ARTWORK,
+    DUPLICATE_DOWNLOAD,
+    INTERRUPTED_IMPORT;
 
     val isRetryable: Boolean
         get() = when (this) {
-            NETWORK_ERROR, TIMEOUT, RATE_LIMITED -> true
+            NETWORK_ERROR, TIMEOUT, RATE_LIMITED, EXPIRED_URL -> true
             PERMISSION_DENIED,
             FILE_NOT_FOUND,
             INVALID_FORMAT,
@@ -89,6 +101,15 @@ enum class ErrorCode {
             INSUFFICIENT_STORAGE,
             INVALID_URL,
             CORRUPT_MEDIA,
+            INVALID_QUERY,
+            INVALID_LINK,
+            UNCERTAIN_MATCH,
+            CHALLENGE_REQUIRED,
+            NO_AUDIO_AVAILABLE,
+            METADATA_FAILED,
+            INVALID_ARTWORK,
+            DUPLICATE_DOWNLOAD,
+            INTERRUPTED_IMPORT,
             UNKNOWN -> false
         }
 
@@ -111,6 +132,16 @@ enum class ErrorCode {
             INSUFFICIENT_STORAGE -> cleanDetail ?: "Not enough free storage space to complete the download."
             INVALID_URL -> cleanDetail ?: "Blocked an invalid or insecure media URL."
             CORRUPT_MEDIA -> cleanDetail ?: "Downloaded audio failed container verification and was discarded."
+            INVALID_QUERY -> cleanDetail ?: "Enter a valid song title, artist name, or supported track link."
+            INVALID_LINK -> cleanDetail ?: "The pasted link is not a recognized Spotify or direct HTTPS audio link."
+            UNCERTAIN_MATCH -> cleanDetail ?: "Multiple candidate recordings found. Select the exact match to continue."
+            CHALLENGE_REQUIRED -> cleanDetail ?: "This provider requires interactive verification or an authorized gateway."
+            NO_AUDIO_AVAILABLE -> cleanDetail ?: "Track metadata was found, but no authorized downloadable audio source is available."
+            EXPIRED_URL -> cleanDetail ?: "The authorized download link expired before transfer completed."
+            METADATA_FAILED -> cleanDetail ?: "Audio downloaded, but metadata enrichment or tagging could not be completed."
+            INVALID_ARTWORK -> cleanDetail ?: "Cover artwork failed validation and was omitted."
+            DUPLICATE_DOWNLOAD -> cleanDetail ?: "This recording is already in your library or active download queue."
+            INTERRUPTED_IMPORT -> cleanDetail ?: "Previous file import was interrupted and can be resumed or reconciled."
             UNKNOWN -> cleanDetail ?: "Something went wrong. Please try again."
         }
     }

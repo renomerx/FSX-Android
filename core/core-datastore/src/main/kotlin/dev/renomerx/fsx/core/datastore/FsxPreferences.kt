@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.Flow
 enum class PlayerThemePreference { DEFAULT, MINIMAL, GRADIENT, BLUR, VINYL, FULL_ART }
 enum class ViewMode               { LIST, GRID, COMPACT_LIST }
 enum class ReplayGainMode         { OFF, TRACK, ALBUM, AUTO }
+enum class StorageOrganizationMode { ARTIST_ALBUM, FLAT, ARTIST_ONLY }
 
 interface FsxPreferences {
     val themeMode: Flow<FsxThemeMode>
@@ -94,4 +95,37 @@ interface FsxPreferences {
 
     val spotidownCandidateEnabled: Flow<Boolean>
     suspend fun setSpotidownCandidateEnabled(enabled: Boolean)
+
+    val spotidownGatewayUrl: Flow<String>
+    suspend fun setSpotidownGatewayUrl(url: String)
+
+    val spotidownProbePublicSite: Flow<Boolean>
+    suspend fun setSpotidownProbePublicSite(enabled: Boolean)
+
+    val preferredProvider: Flow<String>
+    suspend fun setPreferredProvider(providerName: String)
+
+    val disabledProviders: Flow<Set<String>>
+    suspend fun setProviderEnabled(providerName: String, enabled: Boolean)
+
+    val jamendoClientId: Flow<String>
+    suspend fun setJamendoClientId(clientId: String)
+
+    val maxConcurrentDownloads: Flow<Int>
+    suspend fun setMaxConcurrentDownloads(count: Int)
+
+    val wifiOnlyDownloads: Flow<Boolean>
+    suspend fun setWifiOnlyDownloads(wifiOnly: Boolean)
+
+    val storageOrganizationMode: Flow<StorageOrganizationMode>
+    suspend fun setStorageOrganizationMode(mode: StorageOrganizationMode)
+
+    val preferredDownloadQuality: Flow<String>
+    suspend fun setPreferredDownloadQuality(quality: String)
+
+    val embedArtworkAndTags: Flow<Boolean>
+    suspend fun setEmbedArtworkAndTags(enabled: Boolean)
+
+    val providerFallbackEnabled: Flow<Boolean>
+    suspend fun setProviderFallbackEnabled(enabled: Boolean)
 }

@@ -19,5 +19,6 @@ tasks.register("clean", Delete::class) {
 subprojects {
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
+        systemProperty("fsx.live.tests", System.getProperty("fsx.live.tests") ?: "false")
     }
 }

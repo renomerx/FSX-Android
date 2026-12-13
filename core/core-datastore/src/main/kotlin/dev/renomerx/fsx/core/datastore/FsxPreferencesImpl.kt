@@ -54,8 +54,19 @@ class FsxPreferencesImpl @Inject constructor(
         val ONBOARDING   = booleanPreferencesKey("onboarding")
         val LOW_POWER    = booleanPreferencesKey("low_power_rendering")
         val REDUCED_MOT  = booleanPreferencesKey("reduced_motion")
-        val MAX_DL_MB    = intPreferencesKey("max_download_size_mb")
-        val SPOTIDOWN_ON = booleanPreferencesKey("spotidown_candidate_enabled")
+        val MAX_DL_MB        = intPreferencesKey("max_download_size_mb")
+        val SPOTIDOWN_ON     = booleanPreferencesKey("spotidown_candidate_enabled")
+        val SPOTIDOWN_URL    = stringPreferencesKey("spotidown_gateway_url")
+        val SPOTIDOWN_PROBE  = booleanPreferencesKey("spotidown_probe_public_site")
+        val PREF_PROVIDER    = stringPreferencesKey("preferred_provider")
+        val DISABLED_PROV    = stringSetPreferencesKey("disabled_providers")
+        val JAMENDO_ID       = stringPreferencesKey("jamendo_client_id")
+        val MAX_CONCURRENT   = intPreferencesKey("max_concurrent_downloads")
+        val WIFI_ONLY        = booleanPreferencesKey("wifi_only_downloads")
+        val STORAGE_ORG      = stringPreferencesKey("storage_organization_mode")
+        val DL_QUALITY       = stringPreferencesKey("preferred_download_quality")
+        val EMBED_TAGS       = booleanPreferencesKey("embed_artwork_and_tags")
+        val FALLBACK_ENABLED = booleanPreferencesKey("provider_fallback_enabled")
     }
 
     private inline fun <reified T : Enum<T>> Flow<Preferences>.enumPref(
@@ -194,5 +205,63 @@ class FsxPreferencesImpl @Inject constructor(
     override val spotidownCandidateEnabled = ds.data.map { it[K.SPOTIDOWN_ON] ?: false }
     override suspend fun setSpotidownCandidateEnabled(enabled: Boolean) {
         ds.edit { it[K.SPOTIDOWN_ON] = enabled }
+    }
+
+    override val spotidownGatewayUrl = ds.data.map { it[K.SPOTIDOWN_URL] ?: "" }
+    override suspend fun setSpotidownGatewayUrl(url: String) {
+        ds.edit { it[K.SPOTIDOWN_URL] = url.trim() }
+    }
+
+    override val spotidownProbePublicSite = ds.data.map { it[K.SPOTIDOWN_PROBE] ?: false }
+    override suspend fun setSpotidownProbePublicSite(enabled: Boolean) {
+        ds.edit { it[K.SPOTIDOWN_PROBE] = enabled }
+    }
+
+    override val preferredProvider = ds.data.map { it[K.PREF_PROVIDER] ?: "SPOTIDOWN" }
+    override suspend fun setPreferredProvider(providerName: String) {
+        ds.edit { it[K.PREF_PROVIDER] = providerName }
+    }
+
+    override val disabledProviders = ds.data.map { it[K.DISABLED_PROV] ?: emptySet() }
+    override suspend fun setProviderEnabled(providerName: String, enabled: Boolean) {
+        ds.edit { prefs ->
+            val current = prefs[K.DISABLED_PROV] ?: emptySet()
+            prefs[K.DISABLED_PROV] = if (enabled) current - providerName else current + providerName
+        }
+    }
+
+    override val jamendoClientId = ds.data.map { it[K.JAMENDO_ID] ?: "" }
+    override suspend fun setJamendoClientId(clientId: String) {
+        ds.edit { it[K.JAMENDO_ID] = clientId.trim() }
+    }
+
+    override val maxConcurrentDownloads = ds.data.map { it[K.MAX_CONCURRENT] ?: 2 }
+    override suspend fun setMaxConcurrentDownloads(count: Int) {
+        ds.edit { it[K.MAX_CONCURRENT] = count.coerceIn(1, 4) }
+    }
+
+    override val wifiOnlyDownloads = ds.data.map { it[K.WIFI_ONLY] ?: false }
+    override suspend fun setWifiOnlyDownloads(wifiOnly: Boolean) {
+        ds.edit { it[K.WIFI_ONLY] = wifiOnly }
+    }
+
+    override val storageOrganizationMode = ds.data.enumPref(K.STORAGE_ORG, StorageOrganizationMode.ARTIST_ALBUM)
+    override suspend fun setStorageOrganizationMode(mode: StorageOrganizationMode) {
+        ds.edit { it[K.STORAGE_ORG] = mode.name }
+    }
+
+    override val preferredDownloadQuality = ds.data.map { it[K.DL_QUALITY] ?: "BEST_AVAILABLE" }
+    override suspend fun setPreferredDownloadQuality(quality: String) {
+        ds.edit { it[K.DL_QUALITY] = quality }
+    }
+
+    override val embedArtworkAndTags = ds.data.map { it[K.EMBED_TAGS] ?: true }
+    override suspend fun setEmbedArtworkAndTags(enabled: Boolean) {
+        ds.edit { it[K.EMBED_TAGS] = enabled }
+    }
+
+    override val providerFallbackEnabled = ds.data.map { it[K.FALLBACK_ENABLED] ?: true }
+    override suspend fun setProviderFallbackEnabled(enabled: Boolean) {
+        ds.edit { it[K.FALLBACK_ENABLED] = enabled }
     }
 }

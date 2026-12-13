@@ -78,5 +78,8 @@ fun SongEntity.toDomain(): Song {
         lastSeenAt       = lastSeenAt,
         sourceProvider   = sourceProvider,
         sourceTrackId    = sourceTrackId,
+        isrc             = isrc,
+        contentSha256    = contentSha256,
+        recordingVersion = recordingVersion,
     )
 }

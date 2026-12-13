@@ -65,6 +65,9 @@ data class Song(
     val lastSeenAt: Long = 0L,
     val sourceProvider: String? = null,
     val sourceTrackId: String? = null,
+    val isrc: String? = null,
+    val contentSha256: String? = null,
+    val recordingVersion: String? = null,
 ) {
     val displayArtist: String
         get() = if (artists.size > 1) artists.joinToString(", ") else artist

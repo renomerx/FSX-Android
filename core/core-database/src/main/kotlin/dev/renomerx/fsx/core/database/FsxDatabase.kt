@@ -40,7 +40,7 @@ import dev.renomerx.fsx.core.database.entity.SongEntity
         DownloadJobEntity::class,
         LyricsCacheEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class FsxDatabase : RoomDatabase() {

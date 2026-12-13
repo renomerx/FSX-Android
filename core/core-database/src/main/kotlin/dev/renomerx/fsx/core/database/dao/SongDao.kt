@@ -41,6 +41,24 @@ interface SongDao {
     @Query("SELECT * FROM songs WHERE id = :id")
     suspend fun getSongById(id: Long): SongEntity?
 
+    @Query("SELECT * FROM songs WHERE content_uri = :contentUri LIMIT 1")
+    fun findByContentUriSync(contentUri: String): SongEntity?
+
+    @Query("SELECT * FROM songs WHERE content_sha256 = :sha256 AND is_available = 1 LIMIT 1")
+    fun findByContentSha256Sync(sha256: String): SongEntity?
+
+    @Query("SELECT * FROM songs WHERE isrc = :isrc AND is_available = 1 LIMIT 1")
+    suspend fun findByIsrc(isrc: String): SongEntity?
+
+    @Query("SELECT * FROM songs WHERE LOWER(title) = LOWER(:title) AND LOWER(artist_name) = LOWER(:artist) AND is_available = 1 LIMIT 1")
+    suspend fun findByTitleAndArtist(title: String, artist: String): SongEntity?
+
+    @Query("SELECT * FROM songs WHERE source_provider = :provider AND source_track_id = :sourceTrackId AND is_available = 1 LIMIT 1")
+    suspend fun findBySourceTrack(provider: String, sourceTrackId: String): SongEntity?
+
+    @Upsert
+    fun upsertSingleSync(song: SongEntity)
+
     @Query("SELECT * FROM songs WHERE id = :id")
     fun observeSongById(id: Long): Flow<SongEntity?>
 

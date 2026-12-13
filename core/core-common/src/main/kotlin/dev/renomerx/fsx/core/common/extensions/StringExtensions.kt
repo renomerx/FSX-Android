@@ -15,11 +15,35 @@ import java.text.Normalizer
  * a native Kotlin approach suitable for large music libraries.
  */
 fun String.normalizeForSearch(): String {
-    return Normalizer.normalize(this, Normalizer.Form.NFD)
-        .replace(Regex("[\\p{InCombiningDiacriticalMarks}]"), "")
+    return Normalizer.normalize(this, Normalizer.Form.NFC)
+        .let { text ->
+            // Strip only Latin combining diacritics while preserving Indic/Arabic/CJK scripts intact
+            val sb = StringBuilder(text.length)
+            for (ch in text) {
+                if (ch in '\u00C0'..'\u024F' || ch in '\u1E00'..'\u1EFF') {
+                    val decomposed = Normalizer.normalize(ch.toString(), Normalizer.Form.NFD)
+                    for (d in decomposed) {
+                        if (Character.getType(d) != Character.NON_SPACING_MARK.toInt()) sb.append(d)
+                    }
+                } else {
+                    sb.append(ch)
+                }
+            }
+            sb.toString()
+        }
         .lowercase()
         .trim()
         .replace(Regex("\\s+"), " ")
+}
+
+/**
+ * Redact query parameters or credentials before writing URLs to diagnostic logs.
+ */
+fun String.redactUrlForLogs(): String {
+    val trimmed = trim()
+    val noUserInfo = trimmed.replace(Regex("^(https?://)[^/@]+@"), "$1***@")
+    val qIdx = noUserInfo.indexOf('?')
+    return if (qIdx >= 0) "${noUserInfo.substring(0, qIdx)}?***" else noUserInfo
 }
 
 /**

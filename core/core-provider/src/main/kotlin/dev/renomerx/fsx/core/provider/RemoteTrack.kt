@@ -4,6 +4,14 @@
  */
 package dev.renomerx.fsx.core.provider
 
+data class AudioFormatOption(
+    val format: String,
+    val quality: AudioQuality,
+    val bitrateKbps: Int? = null,
+    val fileSizeBytes: Long? = null,
+    val downloadUrl: String,
+)
+
 data class RemoteTrack(
     val id          : String,
     val title       : String,
@@ -28,12 +36,26 @@ data class RemoteTrack(
     val trackNumber : Int? = null,
     val explicit    : Boolean = false,
     val matchConfidence: MatchConfidence = MatchConfidence.UNVERIFIED,
+    val discNumber  : Int? = null,
+    val releaseDate : String? = null,
+    val recordingVersion: String? = null,
+    val spotifyTrackId: String? = null,
+    val musicBrainzId: String? = null,
+    val previewUrl  : String? = null,
+    val isPreviewOnly: Boolean = false,
+    val availableFormats: List<AudioFormatOption> = emptyList(),
+    val bitrateKbps : Int? = null,
+    val fileSizeBytes: Long? = null,
+    val contributingArtists: List<String> = emptyList(),
 )
 
 enum class ProviderType {
-    SPOTIFY,
-    JAMENDO,
     SPOTIDOWN,
+    SPOTIFY,
+    ITUNES,
+    ARCHIVE_ORG,
+    JAMENDO,
+    DIRECT_URL,
     SOUNDCLOUD,
     LOCAL,
     UNKNOWN,
@@ -51,6 +73,7 @@ data class RemoteSearchResults(
     val query     : String,
     val hasMore   : Boolean = false,
     val nextOffset: Int     = 0,
+    val warningMessage: String? = null,
 )
 
 data class RemoteAlbum(

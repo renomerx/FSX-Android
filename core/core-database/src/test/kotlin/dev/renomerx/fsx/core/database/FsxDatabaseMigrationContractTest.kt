@@ -18,31 +18,31 @@ import java.io.File
 class FsxDatabaseMigrationContractTest {
 
     @Test
-    fun `FsxDatabase is on version 3 with exportSchema enabled`() {
+    fun `FsxDatabase is on version 4 with exportSchema enabled`() {
         val schemaDir = listOf(
             File("schemas/dev.renomerx.fsx.core.database.FsxDatabase"),
             File("core/core-database/schemas/dev.renomerx.fsx.core.database.FsxDatabase"),
         ).first { it.exists() }
-        val v3File = File(schemaDir, "3.json")
-        assertThat(v3File.exists()).isTrue()
+        val v4File = File(schemaDir, "4.json")
+        assertThat(v4File.exists()).isTrue()
 
-        val root = Json.parseToJsonElement(v3File.readText()).jsonObject
+        val root = Json.parseToJsonElement(v4File.readText()).jsonObject
         val dbVersion = root["database"]!!.jsonObject["version"]!!.jsonPrimitive.int
-        assertThat(dbVersion).isEqualTo(3)
+        assertThat(dbVersion).isEqualTo(4)
 
         val dbSource = File("src/main/kotlin/dev/renomerx/fsx/core/database/FsxDatabase.kt")
             .takeIf { it.exists() }
             ?: File("core/core-database/src/main/kotlin/dev/renomerx/fsx/core/database/FsxDatabase.kt")
         val sourceText = dbSource.readText()
-        assertThat(sourceText).contains("version = 3")
+        assertThat(sourceText).contains("version = 4")
         assertThat(sourceText).contains("exportSchema = true")
     }
 
     @Test
-    fun `FsxDatabaseMigrations covers contiguous v1 to v2 to v3 path`() {
+    fun `FsxDatabaseMigrations covers contiguous v1 to v4 path`() {
         val migrations = FsxDatabaseMigrations.ALL_MIGRATIONS
         assertThat(migrations.map { it.startVersion to it.endVersion })
-            .containsExactly(1 to 2, 2 to 3)
+            .containsExactly(1 to 2, 2 to 3, 3 to 4)
             .inOrder()
     }
 
@@ -90,7 +90,23 @@ class FsxDatabaseMigrationContractTest {
     }
 
     @Test
-    fun `exported Room schemas exist for versions 1, 2, and 3`() {
+    fun `MIGRATION_3_4 adds Phase 1A metadata and checkpoint columns non-destructively`() {
+        val db = mockk<SupportSQLiteDatabase>(relaxed = true)
+        FsxDatabaseMigrations.MIGRATION_3_4.migrate(db)
+
+        verify {
+            db.execSQL("ALTER TABLE `songs` ADD COLUMN `isrc` TEXT")
+            db.execSQL("ALTER TABLE `songs` ADD COLUMN `content_sha256` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `publication_checkpoint` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `metadata_incomplete` INTEGER NOT NULL DEFAULT 0")
+        }
+        verify(exactly = 0) {
+            db.execSQL(match<String> { it.contains("DROP TABLE", ignoreCase = true) })
+        }
+    }
+
+    @Test
+    fun `exported Room schemas exist for versions 1, 2, 3, and 4`() {
         val schemaDir = listOf(
             File("schemas/dev.renomerx.fsx.core.database.FsxDatabase"),
             File("core/core-database/schemas/dev.renomerx.fsx.core.database.FsxDatabase"),
@@ -99,5 +115,6 @@ class FsxDatabaseMigrationContractTest {
         assertThat(File(schemaDir, "1.json").exists()).isTrue()
         assertThat(File(schemaDir, "2.json").exists()).isTrue()
         assertThat(File(schemaDir, "3.json").exists()).isTrue()
+        assertThat(File(schemaDir, "4.json").exists()).isTrue()
     }
 }

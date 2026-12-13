@@ -17,6 +17,8 @@ enum class ProviderCapability {
     DOWNLOAD,
     METADATA_ENRICHMENT,
     ISRC_LOOKUP,
+    DIRECT_URL_IMPORT,
+    ARTWORK_RETRIEVAL,
 }
 
 data class ProviderCapabilities(
@@ -45,6 +47,10 @@ sealed interface ProviderAvailability {
         val reason: String,
     ) : ProviderAvailability
 
+    data class ChallengeRequired(val reason: String) : ProviderAvailability
+
+    data class AuthRequired(val reason: String) : ProviderAvailability
+
     data class Unavailable(
         val reason: String,
         val errorCode: ErrorCode = ErrorCode.PROVIDER_UNAVAILABLE,
@@ -59,6 +65,7 @@ data class ProviderHealth(
     val lastFailureAtMs: Long? = null,
     val rateLimitedUntilMs: Long? = null,
     val lastError: String? = null,
+    val lastErrorCode: ErrorCode? = null,
 )
 
 /**
@@ -76,7 +83,7 @@ sealed interface ExternalTrackIdentifier {
 /**
  * Extended provider contract built on top of [MusicProvider] that exposes
  * explicit capability flags, runtime availability diagnostics, and structured
- * identifier resolution (Spotify links, ISRCs, provider track IDs).
+ * identifier resolution (Spotify links, ISRCs, direct audio URLs, provider track IDs).
  */
 interface AudioSourceProvider : MusicProvider {
     val capabilities: ProviderCapabilities
@@ -91,20 +98,79 @@ interface AudioSourceProvider : MusicProvider {
                 code = ErrorCode.UNSUPPORTED_TRACK,
             )
         }
+
+    suspend fun fetchFreshDownloadUrl(trackId: String): FsxResult<String> = getDownloadUrl(trackId)
 }
 
 /**
- * Parses Spotify links and URIs plus ISRC strings without making network requests.
+ * Parses Spotify links and URIs (including share-sheet snippets), ISRC strings,
+ * and direct HTTPS audio URLs without making network requests.
  */
 object SpotifyLinkParser {
     private val SPOTIFY_ID_REGEX = Regex("^[A-Za-z0-9]{22}$")
     private val SPOTIFY_URI_REGEX = Regex("^spotify:(track|album|playlist):([A-Za-z0-9]{22})(?:\\?.*)?$", RegexOption.IGNORE_CASE)
+    private val EMBEDDED_SPOTIFY_URL_REGEX = Regex("https?://(?:open|play)\\.spotify\\.com/[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
+    private val EMBEDDED_SPOTIFY_URI_REGEX = Regex("spotify:(?:track|album|playlist):[A-Za-z0-9]{22}", RegexOption.IGNORE_CASE)
     private val ISRC_REGEX = Regex("^(?:isrc:)?([A-Z]{2}[A-Z0-9]{3}\\d{7})$", RegexOption.IGNORE_CASE)
+    private val DIRECT_AUDIO_EXT_REGEX = Regex("\\.(mp3|flac|m4a|ogg|opus|wav|aac)(?:\\?.*|#.*)?$", RegexOption.IGNORE_CASE)
 
     fun parse(input: String): ExternalTrackIdentifier? {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return null
 
+        parseDirectToken(trimmed)?.let { return it }
+
+        // Handle Android share-sheet messages like: "Song Title https://open.spotify.com/track/..."
+        EMBEDDED_SPOTIFY_URL_REGEX.find(trimmed)?.value?.let { foundUrl ->
+            parseDirectToken(foundUrl)?.let { return it }
+        }
+        EMBEDDED_SPOTIFY_URI_REGEX.find(trimmed)?.value?.let { foundUri ->
+            parseDirectToken(foundUri)?.let { return it }
+        }
+
+        return null
+    }
+
+    fun parseStrict(input: String): FsxResult<ExternalTrackIdentifier> {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) {
+            return FsxResult.Error("Enter a song title, artist, Spotify link, or direct HTTPS audio URL.", code = ErrorCode.INVALID_QUERY)
+        }
+        parse(trimmed)?.let { return FsxResult.Success(it) }
+
+        val looksLikeSpotify = trimmed.contains("spotify.com", ignoreCase = true) ||
+            trimmed.startsWith("spotify:", ignoreCase = true) ||
+            trimmed.contains("spotify.link", ignoreCase = true)
+        if (looksLikeSpotify) {
+            return FsxResult.Error(
+                message = "Invalid or unsupported Spotify link. Paste a valid Spotify track URL (open.spotify.com/track/...) or spotify:track: URI.",
+                code = ErrorCode.INVALID_LINK,
+            )
+        }
+
+        if (trimmed.startsWith("http://", ignoreCase = true)) {
+            return FsxResult.Error(
+                message = "Only HTTPS URLs are permitted for security.",
+                code = ErrorCode.INVALID_URL,
+            )
+        }
+
+        if (trimmed.startsWith("https://", ignoreCase = true)) {
+            val uri = runCatching { URI(trimmed) }.getOrNull()
+            if (uri?.host.isNullOrBlank()) {
+                return FsxResult.Error("Malformed HTTPS URL.", code = ErrorCode.INVALID_URL)
+            }
+            return FsxResult.Success(ExternalTrackIdentifier.DirectAudioUrl(trimmed))
+        }
+
+        return FsxResult.Success(ExternalTrackIdentifier.FreeTextQuery(trimmed))
+    }
+
+    fun parseOrQuery(input: String): ExternalTrackIdentifier {
+        return parse(input) ?: ExternalTrackIdentifier.FreeTextQuery(input.trim())
+    }
+
+    private fun parseDirectToken(trimmed: String): ExternalTrackIdentifier? {
         SPOTIFY_URI_REGEX.matchEntire(trimmed)?.let { match ->
             val kind = match.groupValues[1].lowercase()
             val id = match.groupValues[2]
@@ -142,13 +208,14 @@ object SpotifyLinkParser {
                         }
                     }
                 }
+                return null
+            }
+
+            if (trimmed.startsWith("https://", ignoreCase = true) && DIRECT_AUDIO_EXT_REGEX.containsMatchIn(uri.path.orEmpty())) {
+                return ExternalTrackIdentifier.DirectAudioUrl(trimmed)
             }
         }
 
         return null
-    }
-
-    fun parseOrQuery(input: String): ExternalTrackIdentifier {
-        return parse(input) ?: ExternalTrackIdentifier.FreeTextQuery(input.trim())
     }
 }
