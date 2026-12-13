@@ -20,6 +20,7 @@ dependencies {
     implementation(project(":core:core-database"))
     implementation(project(":core:core-scanner"))
     implementation(project(":core:core-search"))
+    implementation(project(":core:core-provider"))
     implementation(project(":feature:feature-player"))
     implementation(platform(libs.compose.bom))
     implementation(libs.bundles.compose)

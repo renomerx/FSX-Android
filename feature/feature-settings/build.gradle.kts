@@ -1,4 +1,10 @@
-plugins { alias(libs.plugins.android.library); alias(libs.plugins.kotlin.android); alias(libs.plugins.kotlin.compose); alias(libs.plugins.hilt); alias(libs.plugins.ksp) }
+plugins {
+    alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.hilt)
+    alias(libs.plugins.ksp)
+}
 android {
     namespace  = "dev.renomerx.fsx.feature.settings"
     compileSdk = libs.versions.compileSdk.get().toInt()
@@ -8,9 +14,19 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
-    implementation(project(":core:core-common")); implementation(project(":core:core-model"))
-    implementation(project(":core:core-ui")); implementation(project(":core:core-database"))
-    implementation(platform(libs.compose.bom)); implementation(libs.bundles.compose)
-    implementation(libs.hilt.android); ksp(libs.hilt.compiler); implementation(libs.hilt.navigation.compose)
+    implementation(project(":core:core-common"))
+    implementation(project(":core:core-model"))
+    implementation(project(":core:core-ui"))
+    implementation(project(":core:core-database"))
+    implementation(project(":core:core-datastore"))
+    implementation(project(":core:core-provider"))
+    implementation(project(":core:core-scanner"))
+    implementation(platform(libs.compose.bom))
+    implementation(libs.bundles.compose)
+    implementation(libs.hilt.android)
+    ksp(libs.hilt.compiler)
+    implementation(libs.hilt.navigation.compose)
+    implementation(libs.timber)
     testImplementation(libs.bundles.testing)
+    testImplementation(libs.junit5.engine)
 }

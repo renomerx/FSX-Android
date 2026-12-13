@@ -23,6 +23,7 @@ dependencies {
     implementation(project(":core:core-model"))
     implementation(project(":core:core-ui"))
     implementation(project(":core:core-database"))
+    implementation(project(":core:core-datastore"))
     implementation(project(":core:core-scanner"))
     implementation(project(":core:core-provider"))
 

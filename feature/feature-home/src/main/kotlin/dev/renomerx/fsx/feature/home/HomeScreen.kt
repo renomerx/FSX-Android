@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -92,6 +93,9 @@ fun HomeScreen(
     onSongClick      : (List<Song>, Int) -> Unit = { _, _ -> },
     onExpandPlayer   : () -> Unit = {},
     onToggleFavorite : (Song?) -> Unit = {},
+    onOpenDiscover   : (String?) -> Unit = {},
+    onOpenDownloads  : () -> Unit = {},
+    onOpenSettings   : () -> Unit = {},
     modifier         : Modifier = Modifier,
 ) {
     val viewModel: HomeViewModel = hiltViewModel()
@@ -110,6 +114,7 @@ fun HomeScreen(
                     onExpandPlayer   = onExpandPlayer,
                     onToggleFavorite = { onToggleFavorite(playerState.currentSong) },
                     onSearchClick    = { showSearch = true },
+                    onSettingsClick  = onOpenSettings,
                 )
             }
 
@@ -137,7 +142,12 @@ fun HomeScreen(
                 item { SongHorizontalRow(songs = uiState.mostPlayed, onSongClick = onSongClick) }
             }
 
-            item { DiscoverSection() }
+            item {
+                DiscoverSection(
+                    onOpenDiscover = onOpenDiscover,
+                    onOpenDownloads = onOpenDownloads,
+                )
+            }
 
             if (uiState.totalSongs == 0) {
                 item { HomeEmptyState() }
@@ -171,6 +181,10 @@ fun HomeScreen(
                             onSongClick(songs, index)
                             showSearch = false
                         },
+                        onSearchOnline = { q ->
+                            showSearch = false
+                            onOpenDiscover(q)
+                        },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -188,6 +202,7 @@ private fun HomeHero(
     onExpandPlayer   : () -> Unit,
     onToggleFavorite : () -> Unit,
     onSearchClick    : () -> Unit,
+    onSettingsClick  : () -> Unit,
 ) {
     val song    = playerState.currentSong
     val artwork = ArtworkUtils.resolveArtworkUri(song?.artworkUri)
@@ -260,11 +275,19 @@ private fun HomeHero(
                         color = FsxColors.TextTertiary,
                     )
                 }
-                IconButton(
-                    onClick  = onSearchClick,
-                    modifier = Modifier.size(44.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.1f)),
-                ) {
-                    Icon(Icons.Filled.Search, "Search", tint = Color.White)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(
+                        onClick  = onSearchClick,
+                        modifier = Modifier.size(44.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.1f)),
+                    ) {
+                        Icon(Icons.Filled.Search, "Search", tint = Color.White)
+                    }
+                    IconButton(
+                        onClick  = onSettingsClick,
+                        modifier = Modifier.size(44.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.1f)),
+                    ) {
+                        Icon(Icons.Filled.Settings, "Provider Settings", tint = Color.White)
+                    }
                 }
             }
 
@@ -459,9 +482,14 @@ private fun SongCard(song: Song, onClick: () -> Unit) {
 // â”€â”€ Discover Section (Jamendo) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @Composable
-private fun DiscoverSection() {
+private fun DiscoverSection(
+    onOpenDiscover: (String?) -> Unit,
+    onOpenDownloads: () -> Unit,
+) {
     val discoveryViewModel: DiscoveryViewModel = hiltViewModel()
     val discoveryState    by discoveryViewModel.uiState.collectAsStateWithLifecycle()
+    val jobs              by discoveryViewModel.jobs.collectAsStateWithLifecycle()
+    val activeCount        = jobs.count { it.status.isActive }
     val uriHandler         = LocalUriHandler.current
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -472,9 +500,24 @@ private fun DiscoverSection() {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Filled.Download, null, tint = FsxColors.ControlActive, modifier = Modifier.size(16.dp))
-                Text("Discover Free Music", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = Color.White)
+                Text("Discover & Acquire", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = Color.White)
             }
-            Text("via Jamendo CC", style = MaterialTheme.typography.labelSmall, color = FsxColors.TextTertiary)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (activeCount > 0) {
+                    Text(
+                        "$activeCount downloading",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = FsxColors.EmeraldAccent,
+                        modifier = Modifier.clickable(onClick = onOpenDownloads),
+                    )
+                }
+                Text(
+                    "Open Discover →",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FsxColors.EmeraldAccent,
+                    modifier = Modifier.clickable { onOpenDiscover(discoveryState.query.takeIf { it.isNotBlank() }) },
+                )
+            }
         }
 
         Row(
@@ -484,9 +527,9 @@ private fun DiscoverSection() {
         ) {
             OutlinedTextField(
                 value         = discoveryState.query,
-                onValueChange = discoveryViewModel::onQueryChange,
+                onValueChange = { discoveryViewModel.onQueryChange(it, autoDebounce = false) },
                 modifier      = Modifier.weight(1f),
-                placeholder   = { Text("Search free CC music...", color = FsxColors.TextTertiary, fontSize = 13.sp) },
+                placeholder   = { Text("Search song title or paste Spotify link...", color = FsxColors.TextTertiary, fontSize = 13.sp) },
                 singleLine    = true,
                 shape         = RoundedCornerShape(12.dp),
                 colors        = OutlinedTextFieldDefaults.colors(
@@ -519,18 +562,22 @@ private fun DiscoverSection() {
             }
         }
 
-        if (discoveryState.error != null) {
+        val banner = discoveryState.error ?: discoveryState.statusNotice
+        if (banner != null) {
             Text(
-                discoveryState.error!!,
+                banner,
                 style    = MaterialTheme.typography.bodySmall,
-                color    = Color(0xFFCF6679),
+                color    = if (discoveryState.error != null) Color(0xFFCF6679) else FsxColors.EmeraldAccent,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
 
         discoveryState.remoteResults.take(8).forEach { track ->
             Row(
-                modifier          = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                modifier          = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenDiscover(discoveryState.query.ifBlank { track.title }) }
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
@@ -547,7 +594,7 @@ private fun DiscoverSection() {
                 }
                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
                     Text(track.title, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, style = MaterialTheme.typography.bodySmall, color = FsxColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${track.artist} • ${track.provider.name}", style = MaterialTheme.typography.bodySmall, color = FsxColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (track.canDownload) {
                     IconButton(
@@ -558,10 +605,10 @@ private fun DiscoverSection() {
                     }
                 } else if (track.externalUrl != null) {
                     IconButton(
-                        onClick  = { uriHandler.openUri(track.externalUrl!!) },
+                        onClick  = { onOpenDiscover(track.externalUrl) },
                         modifier = Modifier.size(36.dp),
                     ) {
-                        Icon(Icons.Filled.OpenInBrowser, "Open", tint = FsxColors.ControlInactive, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.OpenInBrowser, "Inspect in Discover", tint = FsxColors.ControlInactive, modifier = Modifier.size(18.dp))
                     }
                 }
             }

@@ -4,85 +4,145 @@
  */
 package dev.renomerx.fsx.feature.importfeature
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.database.dao.DownloadJobDao
 import dev.renomerx.fsx.core.database.entity.DownloadJobEntity
+import dev.renomerx.fsx.core.model.Playlist
+import dev.renomerx.fsx.core.model.Song
 import dev.renomerx.fsx.core.scanner.download.DownloadJobState
 import dev.renomerx.fsx.core.scanner.download.DownloadRepository
+import dev.renomerx.fsx.core.scanner.download.DownloadRequest
+import dev.renomerx.fsx.core.scanner.repository.PlaylistRepository
+import dev.renomerx.fsx.core.scanner.repository.SongRepository
 import dev.renomerx.fsx.core.scanner.storage.FsxStorageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.util.UUID
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 data class DownloadJob(
-    val id              : String,
-    val title           : String,
-    val artist          : String,
-    val album           : String?,
-    val artworkUrl      : String?,
-    val status          : DownloadStatus,
-    val progress        : Float,
-    val bytesDone       : Long,
-    val bytesTotal      : Long,
-    val transferSpeedBps: Long = 0L,
-    val etaSeconds      : Int? = null,
-    val errorMessage    : String?,
-    val outputPath      : String?,
-    val createdAt       : Long,
-    val provider        : String = "local",
-    val fileFormat      : String? = null,
-)
+    val id                 : String,
+    val title              : String,
+    val artist             : String,
+    val album              : String?,
+    val artworkUrl         : String?,
+    val status             : DownloadStatus,
+    val progress           : Float,
+    val bytesDone          : Long,
+    val bytesTotal         : Long,
+    val transferSpeedBps   : Long = 0L,
+    val etaSeconds         : Int? = null,
+    val errorMessage       : String?,
+    val errorCode          : String? = null,
+    val outputPath         : String?,
+    val mediaStoreUri      : String? = null,
+    val createdAt          : Long,
+    val provider           : String = "local",
+    val sourceTrackId      : String? = null,
+    val fileFormat         : String? = null,
+    val canResume          : Boolean = false,
+    val metadataIncomplete : Boolean = false,
+    val metadataProvenance : String? = null,
+    val isrc               : String? = null,
+    val recordingVersion   : String? = null,
+) {
+    val isIndeterminate: Boolean get() = bytesTotal <= 0L && status == DownloadStatus.DOWNLOADING
+}
 
-enum class DownloadStatus {
-    QUEUED,
-    RESOLVING,
-    DOWNLOADING,
-    VERIFYING,
-    IMPORTING,
-    COMPLETED,
-    FAILED,
-    CANCELLED;
+enum class DownloadStatus(val label: String) {
+    QUEUED("Queued"),
+    RESOLVING_TRACK("Resolving track"),
+    RESOLVING_SOURCE("Resolving source"),
+    FETCHING_METADATA("Fetching metadata"),
+    DOWNLOADING("Downloading"),
+    PAUSED("Paused"),
+    VERIFYING_AUDIO("Verifying audio"),
+    PROCESSING_METADATA("Embedding tags"),
+    SAVING("Saving to Music/FSX"),
+    IMPORTING("Indexing library"),
+    COMPLETED("Completed"),
+    FAILED("Failed"),
+    CANCELLED("Cancelled");
+
+    val isRunning: Boolean
+        get() = this != QUEUED && this != PAUSED && !isTerminal
 
     val isActive: Boolean
-        get() = this == QUEUED || this == RESOLVING || this == DOWNLOADING || this == VERIFYING || this == IMPORTING
+        get() = !isTerminal
 
-    val isTerminal: Boolean get() = !isActive
+    val isTerminal: Boolean
+        get() = this == COMPLETED || this == FAILED || this == CANCELLED
 }
 
 internal fun DownloadJobState.toUiStatus(): DownloadStatus = when (this) {
     DownloadJobState.QUEUED -> DownloadStatus.QUEUED
-    DownloadJobState.RESOLVING -> DownloadStatus.RESOLVING
+    DownloadJobState.RESOLVING_TRACK -> DownloadStatus.RESOLVING_TRACK
+    DownloadJobState.RESOLVING_SOURCE -> DownloadStatus.RESOLVING_SOURCE
+    DownloadJobState.FETCHING_METADATA -> DownloadStatus.FETCHING_METADATA
     DownloadJobState.DOWNLOADING -> DownloadStatus.DOWNLOADING
-    DownloadJobState.VERIFYING -> DownloadStatus.VERIFYING
+    DownloadJobState.PAUSED -> DownloadStatus.PAUSED
+    DownloadJobState.VERIFYING_AUDIO -> DownloadStatus.VERIFYING_AUDIO
+    DownloadJobState.PROCESSING_METADATA -> DownloadStatus.PROCESSING_METADATA
+    DownloadJobState.SAVING -> DownloadStatus.SAVING
     DownloadJobState.IMPORTING -> DownloadStatus.IMPORTING
     DownloadJobState.COMPLETED -> DownloadStatus.COMPLETED
     DownloadJobState.FAILED -> DownloadStatus.FAILED
     DownloadJobState.CANCELLED -> DownloadStatus.CANCELLED
 }
 
+internal fun DownloadJobEntity.toUiDomainJob() = DownloadJob(
+    id = id,
+    title = title,
+    artist = artist,
+    album = album,
+    artworkUrl = artworkUrl,
+    status = DownloadJobState.fromRaw(status).toUiStatus(),
+    progress = progress,
+    bytesDone = bytesDone,
+    bytesTotal = bytesTotal,
+    transferSpeedBps = transferSpeedBps,
+    etaSeconds = etaSeconds,
+    errorMessage = errorMessage,
+    errorCode = errorCode,
+    outputPath = outputPath,
+    mediaStoreUri = mediaStoreUri,
+    createdAt = createdAt,
+    provider = provider,
+    sourceTrackId = sourceTrackId,
+    fileFormat = fileFormat,
+    canResume = canResume,
+    metadataIncomplete = metadataIncomplete,
+    metadataProvenance = metadataProvenance,
+    isrc = isrc,
+    recordingVersion = recordingVersion,
+)
+
 data class ImportUiState(
-    val query          : String                        = "",
-    val jobs           : List<DownloadJob>             = emptyList(),
+    val query          : String                         = "",
     val storageInfo    : FsxStorageManager.StorageInfo? = null,
-    val isLoading      : Boolean                       = false,
-    val providerMessage: String                        = "",
+    val isImporting    : Boolean                        = false,
+    val statusNotice   : String?                        = null,
+    val error          : String?                        = null,
 )
 
 @HiltViewModel
 class ImportViewModel @Inject constructor(
-    private val downloadJobDao    : DownloadJobDao,
     private val storageManager    : FsxStorageManager,
     private val downloadRepository: DownloadRepository,
+    private val songRepository    : SongRepository,
+    private val playlistRepository: PlaylistRepository,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ImportUiState())
@@ -90,10 +150,18 @@ class ImportViewModel @Inject constructor(
 
     val jobs: StateFlow<List<DownloadJob>> = downloadRepository
         .observeAllJobs()
-        .map { entities -> entities.map { it.toDomain() } }
+        .map { entities -> entities.map { it.toUiDomainJob() } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val playlists: StateFlow<List<Playlist>> = playlistRepository
+        .observePlaylists()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
+        refreshStorageInfo()
+    }
+
+    fun refreshStorageInfo() {
         viewModelScope.launch(Dispatchers.IO) {
             storageManager.cleanupTempFiles()
             val info = storageManager.getStorageInfo()
@@ -101,48 +169,55 @@ class ImportViewModel @Inject constructor(
         }
     }
 
-    private fun loadStorageInfo() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val info = storageManager.getStorageInfo()
-            _uiState.update { it.copy(storageInfo = info) }
+    fun importLocalUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isImporting = true, error = null, statusNotice = null) }
+            val result = withContext(Dispatchers.IO) {
+                downloadRepository.importLocalAudioUris(uris)
+            }
+            when (result) {
+                is FsxResult.Success -> {
+                    refreshStorageInfo()
+                    _uiState.update {
+                        it.copy(
+                            isImporting = false,
+                            statusNotice = "Imported ${result.data} audio file(s) into Music/FSX and library.",
+                        )
+                    }
+                }
+                is FsxResult.Error -> {
+                    _uiState.update { it.copy(isImporting = false, error = result.userMessage()) }
+                }
+                is FsxResult.Loading -> Unit
+            }
         }
     }
 
-    fun onQueryChange(query: String) {
-        _uiState.update { it.copy(query = query) }
+    fun pauseJob(jobId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            when (val res = downloadRepository.pauseJob(jobId)) {
+                is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
+                else -> Unit
+            }
+        }
     }
 
-    fun queueLocalImport(filePath: String, title: String, artist: String) {
+    fun resumeJob(jobId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val jobId = UUID.randomUUID().toString()
-            val now = System.currentTimeMillis()
-            downloadJobDao.insert(
-                DownloadJobEntity(
-                    id = jobId,
-                    title = title,
-                    artist = artist,
-                    album = null,
-                    artworkUrl = null,
-                    sourceUrl = null,
-                    outputPath = filePath,
-                    tempPath = null,
-                    status = DownloadJobState.COMPLETED.name,
-                    progress = 1f,
-                    bytesDone = 0L,
-                    bytesTotal = 0L,
-                    createdAt = now,
-                    completedAt = now,
-                    provider = "local_import",
-                    updatedAt = now,
-                )
-            )
-            loadStorageInfo()
+            when (val res = downloadRepository.resumeJob(jobId)) {
+                is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
+                else -> Unit
+            }
         }
     }
 
     fun retryJob(jobId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            downloadRepository.retryJob(jobId)
+            when (val res = downloadRepository.retryJob(jobId)) {
+                is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
+                else -> Unit
+            }
         }
     }
 
@@ -155,33 +230,63 @@ class ImportViewModel @Inject constructor(
     fun deleteJob(jobId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             downloadRepository.deleteJob(jobId)
-            loadStorageInfo()
+            refreshStorageInfo()
         }
     }
 
     fun clearCompleted() {
         viewModelScope.launch(Dispatchers.IO) {
             downloadRepository.clearCompleted()
-            loadStorageInfo()
+            refreshStorageInfo()
         }
     }
 
-    private fun DownloadJobEntity.toDomain() = DownloadJob(
-        id = id,
-        title = title,
-        artist = artist,
-        album = album,
-        artworkUrl = artworkUrl,
-        status = DownloadJobState.fromRaw(status).toUiStatus(),
-        progress = progress,
-        bytesDone = bytesDone,
-        bytesTotal = bytesTotal,
-        transferSpeedBps = transferSpeedBps,
-        etaSeconds = etaSeconds,
-        errorMessage = errorMessage,
-        outputPath = outputPath,
-        createdAt = createdAt,
-        provider = provider,
-        fileFormat = fileFormat,
-    )
+    fun resolveSongForJob(job: DownloadJob, onResolved: (Song) -> Unit) {
+        viewModelScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                val all = songRepository.getAllSongs().first()
+                all.firstOrNull {
+                    (!job.mediaStoreUri.isNullOrBlank() && it.contentUri == job.mediaStoreUri) ||
+                        (!job.outputPath.isNullOrBlank() && it.filePath == job.outputPath)
+                } ?: songRepository.findMatchingLocalSong(
+                    title = job.title,
+                    artist = job.artist,
+                    isrc = job.isrc,
+                    sourceProvider = job.provider,
+                    sourceTrackId = job.sourceTrackId,
+                )
+            }
+            if (found != null) {
+                onResolved(found)
+            } else {
+                _uiState.update { it.copy(error = "Song is not yet indexed in local library; tap Scan Library if moved externally.") }
+            }
+        }
+    }
+
+    fun addSongToPlaylist(playlistId: Long, songId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            when (val res = playlistRepository.addSongToPlaylist(playlistId, songId)) {
+                is FsxResult.Success -> _uiState.update {
+                    it.copy(statusNotice = if (res.data) "Added to playlist." else "Song already in playlist.")
+                }
+                is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
+                is FsxResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun createPlaylistWithSong(name: String, songId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            when (val res = playlistRepository.createPlaylist(name, initialSongIds = listOf(songId))) {
+                is FsxResult.Success -> _uiState.update { it.copy(statusNotice = "Created playlist '$name'.") }
+                is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
+                is FsxResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun dismissBanner() {
+        _uiState.update { it.copy(error = null, statusNotice = null) }
+    }
 }

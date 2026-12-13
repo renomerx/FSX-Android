@@ -57,10 +57,11 @@ import dev.renomerx.fsx.core.ui.theme.FsxColors
 
 @Composable
 fun SearchScreen(
-    onPlaySongs  : (List<Song>, Int) -> Unit = { _, _ -> },
-    onAlbumClick : (Long) -> Unit = {},
-    onArtistClick: (String) -> Unit = {},
-    modifier     : Modifier = Modifier,
+    onPlaySongs     : (List<Song>, Int) -> Unit = { _, _ -> },
+    onAlbumClick    : (Long) -> Unit = {},
+    onArtistClick   : (String) -> Unit = {},
+    onSearchOnline  : (String) -> Unit = {},
+    modifier        : Modifier = Modifier,
 ) {
     val viewModel: SearchViewModel = hiltViewModel()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -74,7 +75,10 @@ fun SearchScreen(
         FsxSearchBar(
             query         = uiState.query,
             onQueryChange = viewModel::onQueryChange,
-            onSearch      = viewModel::onSearch,
+            onSearch      = {
+                viewModel.onSearch(it)
+                if (uiState.isRemoteLink) onSearchOnline(it)
+            },
             onClear       = viewModel::clearQuery,
         )
 
@@ -85,6 +89,23 @@ fun SearchScreen(
             )
         }
 
+        if (uiState.query.isNotBlank()) {
+            TextButton(
+                onClick = { onSearchOnline(uiState.query) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    text = if (uiState.isRemoteLink) {
+                        "Resolve link in Discover & Acquire →"
+                    } else {
+                        "Search \"${uiState.query}\" online in Discover →"
+                    },
+                    color = FsxColors.EmeraldAccent,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+
         if (uiState.query.isBlank()) {
             RecentSearches(
                 recent   = uiState.recentSearches,
@@ -93,10 +114,11 @@ fun SearchScreen(
             )
         } else {
             SearchResultsList(
-                uiState       = uiState,
-                onPlaySongs   = onPlaySongs,
-                onAlbumClick  = onAlbumClick,
-                onArtistClick = onArtistClick,
+                uiState        = uiState,
+                onPlaySongs    = onPlaySongs,
+                onAlbumClick   = onAlbumClick,
+                onArtistClick  = onArtistClick,
+                onSearchOnline = { onSearchOnline(uiState.query) },
             )
         }
     }
@@ -199,10 +221,11 @@ private fun RecentSearches(
 
 @Composable
 private fun SearchResultsList(
-    uiState      : SearchUiState,
-    onPlaySongs  : (List<Song>, Int) -> Unit,
-    onAlbumClick : (Long) -> Unit,
-    onArtistClick: (String) -> Unit,
+    uiState       : SearchUiState,
+    onPlaySongs   : (List<Song>, Int) -> Unit,
+    onAlbumClick  : (Long) -> Unit,
+    onArtistClick : (String) -> Unit,
+    onSearchOnline: () -> Unit,
 ) {
     val results = uiState.results
     val filter  = uiState.activeFilter
@@ -217,13 +240,16 @@ private fun SearchResultsList(
     if (results.isEmpty) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("No results for", style = MaterialTheme.typography.bodyMedium, color = FsxColors.TextTertiary)
+                Text("No local results for", style = MaterialTheme.typography.bodyMedium, color = FsxColors.TextTertiary)
                 Text(
                     text     = "\"${uiState.query}\"",
                     style    = MaterialTheme.typography.titleMedium,
                     color    = FsxColors.TextPrimary,
                     modifier = Modifier.padding(top = 4.dp),
                 )
+                TextButton(onClick = onSearchOnline, modifier = Modifier.padding(top = 8.dp)) {
+                    Text("Search Online in Discover", color = FsxColors.EmeraldAccent)
+                }
             }
         }
         return

@@ -23,7 +23,12 @@ import dev.renomerx.fsx.core.model.Genre
 import dev.renomerx.fsx.core.ui.theme.FsxColors
 
 @Composable
-fun GenresTab(genres: List<Genre>, isLoading: Boolean, modifier: Modifier = Modifier) {
+fun GenresTab(
+    genres: List<Genre>,
+    isLoading: Boolean,
+    onGenreClick: (String) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
     when {
         isLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(color = FsxColors.ControlActive)
@@ -34,7 +39,10 @@ fun GenresTab(genres: List<Genre>, isLoading: Boolean, modifier: Modifier = Modi
         else -> LazyColumn(modifier = modifier.fillMaxSize()) {
             items(genres, key = { it.id }) { genre ->
                 Row(
-                    modifier          = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onGenreClick(genre.name) }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -44,7 +52,7 @@ fun GenresTab(genres: List<Genre>, isLoading: Boolean, modifier: Modifier = Modi
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        text  = "${genre.songCount}",
+                        text  = "${genre.songCount} songs",
                         style = MaterialTheme.typography.bodySmall,
                         color = FsxColors.TextSecondary,
                     )

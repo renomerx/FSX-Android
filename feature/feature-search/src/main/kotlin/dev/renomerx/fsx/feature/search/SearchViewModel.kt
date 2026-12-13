@@ -6,6 +6,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.renomerx.fsx.core.model.Album
 import dev.renomerx.fsx.core.model.Artist
 import dev.renomerx.fsx.core.model.Song
+import dev.renomerx.fsx.core.provider.SpotifyLinkParser
 import dev.renomerx.fsx.core.scanner.repository.SongRepository
 import dev.renomerx.fsx.core.search.FsxSearchEngine
 import dev.renomerx.fsx.core.search.SearchResults
@@ -27,6 +28,7 @@ data class SearchUiState(
     val query         : String        = "",
     val results       : SearchResults = SearchResults(),
     val isSearching   : Boolean       = false,
+    val isRemoteLink  : Boolean       = false,
     val recentSearches: List<String>  = emptyList(),
     val activeFilter  : SearchFilter  = SearchFilter.ALL,
 )
@@ -90,7 +92,8 @@ class SearchViewModel @Inject constructor(
 
     fun onQueryChange(query: String) {
         _query.value = query
-        _uiState.update { it.copy(query = query) }
+        val isLink = SpotifyLinkParser.parse(query) != null || query.trim().startsWith("https://", ignoreCase = true)
+        _uiState.update { it.copy(query = query, isRemoteLink = isLink) }
     }
 
     fun onSearch(query: String) {
