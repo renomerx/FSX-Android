@@ -39,20 +39,24 @@ class SongRepositoryImpl @Inject constructor(
 
     override fun getAllGenres(): Flow<List<Genre>> =
         songDao.getAllSongs().map { songs ->
-            songs.mapNotNull { it.genre }
+            songs.mapNotNull { it.genre?.trim()?.takeIf { g -> g.isNotBlank() } }
                 .groupBy { it }
                 .entries
-                .mapIndexed { i, (name, list) ->
-                    Genre(id = i.toLong(), name = name, songCount = list.size)
+                .map { (name, list) ->
+                    Genre(
+                        id = dev.renomerx.fsx.core.scanner.LibraryReconciler.stableArtistId("genre:$name"),
+                        name = name,
+                        songCount = list.size,
+                    )
                 }
                 .sortedBy { it.name }
         }
 
     override fun getAllFolders(): Flow<List<Folder>> =
         songDao.getFolderSummaries().map { summaries ->
-            summaries.mapIndexed { i, summary ->
+            summaries.map { summary ->
                 Folder(
-                    id = i.toLong(),
+                    id = dev.renomerx.fsx.core.scanner.LibraryReconciler.stableArtistId("folder:${summary.folderPath}"),
                     path = summary.folderPath,
                     name = File(summary.folderPath).name.ifBlank { summary.folderPath },
                     songCount = summary.songCount,
@@ -92,6 +96,25 @@ class SongRepositoryImpl @Inject constructor(
 
     override suspend fun getSongById(id: Long): Song? =
         songDao.getSongById(id)?.toDomain()
+
+    override suspend fun findMatchingLocalSong(
+        title: String,
+        artist: String,
+        isrc: String?,
+        sourceProvider: String?,
+        sourceTrackId: String?,
+    ): Song? {
+        if (!isrc.isNullOrBlank()) {
+            songDao.findByIsrc(isrc.trim())?.let { return it.toDomain() }
+        }
+        if (!sourceProvider.isNullOrBlank() && !sourceTrackId.isNullOrBlank()) {
+            songDao.findBySourceTrack(sourceProvider, sourceTrackId)?.let { return it.toDomain() }
+        }
+        if (title.isNotBlank() && artist.isNotBlank()) {
+            songDao.findByTitleAndArtist(title.trim(), artist.trim())?.let { return it.toDomain() }
+        }
+        return null
+    }
 
     override suspend fun searchSongs(query: String): List<Song> =
         songDao.searchSongs(query.lowercase().trim()).map { it.toDomain() }

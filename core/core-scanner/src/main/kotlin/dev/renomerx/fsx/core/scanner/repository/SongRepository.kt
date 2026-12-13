@@ -31,6 +31,13 @@ interface SongRepository {
     fun getAlbumCount(): Flow<Int>
     fun getArtistCount(): Flow<Int>
     suspend fun getSongById(id: Long): Song?
+    suspend fun findMatchingLocalSong(
+        title: String,
+        artist: String,
+        isrc: String? = null,
+        sourceProvider: String? = null,
+        sourceTrackId: String? = null,
+    ): Song?
     suspend fun searchSongs(query: String): List<Song>
     suspend fun setFavorite(id: Long, isFavorite: Boolean)
     suspend fun incrementPlayCount(id: Long)

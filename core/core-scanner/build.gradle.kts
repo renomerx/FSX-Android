@@ -20,6 +20,8 @@ dependencies {
     implementation(project(":core:core-model"))
     implementation(project(":core:core-common"))
     implementation(project(":core:core-database"))
+    implementation(project(":core:core-datastore"))
+    implementation(project(":core:core-provider"))
 
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)

@@ -5,17 +5,40 @@
  * DownloadWorker — Persistent, hardened WorkManager worker for authorized downloads.
  *
  * Lifecycle:
- *   QUEUED -> RESOLVING -> DOWNLOADING -> VERIFYING -> IMPORTING -> COMPLETED | FAILED | CANCELLED
+ *   QUEUED -> RESOLVING_TRACK -> RESOLVING_SOURCE -> FETCHING_METADATA -> DOWNLOADING
+ *   -> VERIFYING_AUDIO -> PROCESSING_METADATA -> SAVING -> IMPORTING -> COMPLETED | FAILED | CANCELLED | PAUSED
  */
 package dev.renomerx.fsx.core.scanner.download
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+import dev.renomerx.fsx.core.common.extensions.formatFileSize
+import dev.renomerx.fsx.core.common.extensions.redactUrlForLogs
 import dev.renomerx.fsx.core.common.result.ErrorCode
 import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.database.FsxDatabase
-import dev.renomerx.fsx.core.scanner.MediaStoreScanner
+import dev.renomerx.fsx.core.database.dao.DownloadJobDao
+import dev.renomerx.fsx.core.database.entity.DownloadJobEntity
+import dev.renomerx.fsx.core.datastore.FsxPreferences
+import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
+import dev.renomerx.fsx.core.provider.AudioSourceProvider
+import dev.renomerx.fsx.core.provider.ProviderRegistry
+import dev.renomerx.fsx.core.provider.ProviderType
+import dev.renomerx.fsx.core.scanner.metadata.AudioMetadataEngine
+import dev.renomerx.fsx.core.scanner.metadata.AudioTagData
+import dev.renomerx.fsx.core.scanner.metadata.MetadataMerger
 import dev.renomerx.fsx.core.scanner.storage.FsxStorageManager
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -31,10 +54,20 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
 import java.io.FileOutputStream
+
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface DownloadWorkerEntryPoint {
+    fun providerRegistry(): ProviderRegistry
+    fun preferences(): FsxPreferences
+    fun database(): FsxDatabase
+    fun storageManager(): FsxStorageManager
+}
 
 class DownloadWorker(
     context: Context,
@@ -44,6 +77,7 @@ class DownloadWorker(
     companion object {
         const val KEY_JOB_ID = "job_id"
         const val KEY_MAX_SIZE_MB = "max_size_mb"
+        private const val CHANNEL_ID = "fsx_downloads"
         private const val PROGRESS_THROTTLE_MS = 250L
         private const val PROGRESS_MIN_DELTA = 0.02f
         private const val BUFFER_BYTES = 16_384
@@ -60,25 +94,88 @@ class DownloadWorker(
         }
     }
 
+    private fun entryPoint(): DownloadWorkerEntryPoint? = runCatching {
+        EntryPointAccessors.fromApplication(applicationContext, DownloadWorkerEntryPoint::class.java)
+    }.getOrNull()
+
     override suspend fun doWork(): Result {
         val jobId = inputData.getString(KEY_JOB_ID) ?: return Result.failure()
         val maxSizeMb = inputData.getInt(KEY_MAX_SIZE_MB, 150).coerceIn(10, 2048)
         val maxBytes = maxSizeMb.toLong() * 1024L * 1024L
 
-        val db = FsxDatabase.getDatabase(applicationContext)
+        val ep = entryPoint()
+        val db = ep?.database() ?: FsxDatabase.getDatabase(applicationContext)
         val jobDao = db.downloadJobDao()
-        val storageManager = FsxStorageManager(applicationContext)
+        val storageManager = ep?.storageManager() ?: FsxStorageManager(applicationContext)
+        val prefs = ep?.preferences()
+        val registry = ep?.providerRegistry()
 
         val job = jobDao.getJobById(jobId) ?: run {
             Timber.e("Download job $jobId not found")
             return Result.failure()
         }
 
-        if (DownloadJobState.fromRaw(job.status) == DownloadJobState.CANCELLED || isStopped) {
+        val currentState = DownloadJobState.fromRaw(job.status)
+        if (currentState == DownloadJobState.CANCELLED || currentState == DownloadJobState.PAUSED || isStopped) {
             return Result.success()
         }
 
-        val initialUrl = job.sourceUrl ?: run {
+        // Recover gracefully if file was already published to MediaStore before crash
+        if (job.publicationCheckpoint == "PUBLISHED" &&
+            !job.mediaStoreUri.isNullOrBlank() &&
+            storageManager.isContentUriReadable(job.mediaStoreUri)
+        ) {
+            val dummyInspected = AudioMetadataEngine.inspectFile(
+                file = job.tempPath?.let(::File)?.takeIf { it.exists() } ?: storageManager.createStagedTempFile(jobId),
+                formatHint = job.fileFormat,
+                androidContext = applicationContext,
+            )
+            val pub = dev.renomerx.fsx.core.scanner.storage.PublicationResult(
+                mediaStoreUri = job.mediaStoreUri,
+                displayPath = job.outputPath ?: job.mediaStoreUri!!,
+                relativePath = "Music/FSX/",
+                fileName = (job.outputPath ?: "track.${job.fileFormat ?: "mp3"}").substringAfterLast('/'),
+                byteSize = job.bytesTotal.coerceAtLeast(job.bytesDone),
+            )
+            IncrementalLibrarySynchronizer.upsertPublishedTrack(
+                context = applicationContext,
+                db = db,
+                publication = pub,
+                inspected = dummyInspected,
+                tags = AudioTagData(
+                    title = job.title,
+                    artist = job.artist,
+                    album = job.album,
+                    albumArtist = job.albumArtist,
+                    trackNumber = job.trackNumber,
+                    discNumber = job.discNumber,
+                    year = job.releaseYear,
+                    releaseDate = job.releaseDate,
+                    genre = job.genre,
+                    isrc = job.isrc,
+                    recordingVersion = job.recordingVersion,
+                    provenance = job.metadataProvenance,
+                ),
+                providerName = job.provider,
+                sourceTrackId = job.sourceTrackId,
+                contentSha256 = job.contentSha256,
+                offlineArtworkPath = null,
+            )
+            jobDao.updateStatus(
+                id = jobId,
+                status = DownloadJobState.COMPLETED.name,
+                time = System.currentTimeMillis(),
+                path = pub.displayPath,
+                error = null,
+                errorCode = null,
+                mediaStoreUri = job.mediaStoreUri,
+                mimeType = job.mimeType,
+                fileFormat = job.fileFormat,
+            )
+            return Result.success()
+        }
+
+        var initialUrl = job.sourceUrl ?: run {
             jobDao.updateStatus(
                 id = jobId,
                 status = DownloadJobState.FAILED.name,
@@ -105,14 +202,27 @@ class DownloadWorker(
             else -> Unit
         }
 
+        val corrId = job.correlationId ?: jobId.take(8)
         val tempFile = job.tempPath?.let { File(it) } ?: storageManager.createStagedTempFile(jobId)
         val nextAttempt = job.attemptCount + 1
         jobDao.incrementAttempt(jobId)
-        jobDao.updateProgress(jobId, DownloadJobState.RESOLVING.name, 0f, 0L, 0L, 0L, null)
-        jobDao.updateTempInfo(jobId, job.etag, tempFile.absolutePath)
+        jobDao.updateProgress(jobId, DownloadJobState.RESOLVING_SOURCE.name, 0.02f, job.bytesDone, job.bytesTotal, 0L, null)
+        jobDao.updateTempInfo(jobId, job.etag, tempFile.absolutePath, job.canResume)
+
+        runCatching {
+            setForeground(createForegroundInfo(jobId, job.title, job.artist, 0, "Preparing download"))
+        }
+
+        val orgMode = runCatching { prefs?.storageOrganizationMode?.first() }.getOrNull()
+            ?: StorageOrganizationMode.ARTIST_ALBUM
+        val embedTags = runCatching { prefs?.embedArtworkAndTags?.first() }.getOrNull() ?: true
+        val maxConcurrent = runCatching { prefs?.maxConcurrentDownloads?.first() }.getOrNull()
+            ?: DownloadManager.DEFAULT_MAX_CONCURRENT_DOWNLOADS
+        val wifiOnly = runCatching { prefs?.wifiOnlyDownloads?.first() }.getOrNull() ?: false
 
         return withContext(Dispatchers.IO) {
             var deleteTempOnExit = true
+            var urlRefreshTried = false
             try {
                 var targetUrl = initialUrl
                 var redirectsRemaining = UrlSecurityValidator.MAX_REDIRECT_HOPS
@@ -125,9 +235,11 @@ class DownloadWorker(
                     val jobEtag = job.etag
                     val canOfferRange = existingBytes > 0L && !jobEtag.isNullOrBlank() && !jobEtag.startsWith("W/")
 
+                    Timber.d("[$corrId] Requesting ${targetUrl.redactUrlForLogs()} (resume=$canOfferRange, offset=$existingBytes)")
                     sharedClient.prepareGet(targetUrl) {
                         if (canOfferRange) {
                             header(HttpHeaders.Range, "bytes=$existingBytes-")
+                            header(HttpHeaders.IfRange, jobEtag)
                         }
                     }.execute { response ->
                         val status = response.status
@@ -152,46 +264,60 @@ class DownloadWorker(
                             return@execute
                         }
 
+                        // Handle expired authorized download URL by re-resolving once from source provider
+                        if ((status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden || status == HttpStatusCode.Gone) &&
+                            !urlRefreshTried &&
+                            registry != null &&
+                            !job.sourceTrackId.isNullOrBlank()
+                        ) {
+                            urlRefreshTried = true
+                            val freshUrl = tryRefreshSourceUrl(registry, job.provider, job.sourceTrackId!!)
+                            if (freshUrl != null && UrlSecurityValidator.validate(freshUrl) is FsxResult.Success) {
+                                Timber.i("[$corrId] Re-resolved fresh download URL for ${job.title}")
+                                targetUrl = freshUrl
+                                redirectsRemaining = UrlSecurityValidator.MAX_REDIRECT_HOPS
+                                return@execute
+                            }
+                        }
+
                         finalResult = handleMediaResponse(
-                            jobId = jobId,
-                            title = job.title,
-                            artist = job.artist,
-                            album = job.album,
-                            previousEtag = job.etag,
+                            corrId = corrId,
+                            job = job,
                             existingBytes = existingBytes,
                             maxBytes = maxBytes,
-                            attemptCount = nextAttempt,
                             sourceUrl = targetUrl,
                             tempFile = tempFile,
                             response = response,
                             jobDao = jobDao,
                             storageManager = storageManager,
                             db = db,
-                        ) { keepTemp ->
-                            deleteTempOnExit = !keepTemp
-                        }
+                            orgMode = orgMode,
+                            embedTags = embedTags,
+                            setKeepTemp = { keepTemp -> deleteTempOnExit = !keepTemp },
+                        )
                     }
                 }
 
                 finalResult ?: Result.failure()
             } catch (ce: CancellationException) {
                 if (isStopped) {
-                    // Explicit worker stop/cancel: keep no orphan temp file if cancelled
                     val refreshed = jobDao.getJobById(jobId)
-                    if (refreshed?.status == DownloadJobState.CANCELLED.name) {
-                        deleteTempOnExit = true
-                    } else {
-                        // System constraint interruption (e.g. lost network): preserve temp for resume
-                        deleteTempOnExit = false
-                        jobDao.updateProgress(
-                            jobId,
-                            DownloadJobState.QUEUED.name,
-                            0f,
-                            if (tempFile.exists()) tempFile.length() else 0L,
-                            job.bytesTotal,
-                            0L,
-                            null,
-                        )
+                    val st = refreshed?.status?.let(DownloadJobState::fromRaw)
+                    when (st) {
+                        DownloadJobState.CANCELLED -> deleteTempOnExit = true
+                        DownloadJobState.PAUSED -> deleteTempOnExit = false
+                        else -> {
+                            deleteTempOnExit = false
+                            jobDao.updateProgress(
+                                jobId,
+                                DownloadJobState.QUEUED.name,
+                                refreshed?.progress ?: 0f,
+                                if (tempFile.exists()) tempFile.length() else 0L,
+                                job.bytesTotal,
+                                0L,
+                                null,
+                            )
+                        }
                     }
                 }
                 throw ce
@@ -199,6 +325,9 @@ class DownloadWorker(
                 val retry = DownloadStateMachine.shouldRetry(dwe.code, nextAttempt)
                 deleteTempOnExit = !retry
                 if (retry) {
+                    if (dwe.retryAfterSeconds != null) {
+                        jobDao.updateRetryAfter(jobId, System.currentTimeMillis() + dwe.retryAfterSeconds * 1000L)
+                    }
                     jobDao.updateProgress(
                         jobId,
                         DownloadJobState.QUEUED.name,
@@ -208,7 +337,7 @@ class DownloadWorker(
                         0L,
                         null,
                     )
-                    Timber.w(dwe, "Transient download failure for $jobId (attempt $nextAttempt); scheduling retry")
+                    Timber.w(dwe, "[$corrId] Transient download failure (attempt $nextAttempt); scheduling retry")
                     Result.retry()
                 } else {
                     jobDao.updateStatus(
@@ -219,7 +348,7 @@ class DownloadWorker(
                         error = dwe.code.toUserMessage(dwe.message),
                         errorCode = dwe.code.name,
                     )
-                    Timber.e(dwe, "Permanent download failure for $jobId")
+                    Timber.e(dwe, "[$corrId] Permanent download failure")
                     Result.failure()
                 }
             } catch (e: Exception) {
@@ -227,7 +356,7 @@ class DownloadWorker(
                 val retry = DownloadStateMachine.shouldRetry(mapped, nextAttempt)
                 deleteTempOnExit = !retry
                 if (retry) {
-                    Timber.w(e, "Unexpected network error for $jobId (attempt $nextAttempt); scheduling retry")
+                    Timber.w(e, "[$corrId] Unexpected network error (attempt $nextAttempt); scheduling retry")
                     Result.retry()
                 } else {
                     jobDao.updateStatus(
@@ -238,44 +367,71 @@ class DownloadWorker(
                         error = mapped.toUserMessage(e.message),
                         errorCode = mapped.name,
                     )
-                    Timber.e(e, "Download failed permanently for $jobId")
+                    Timber.e(e, "[$corrId] Download failed permanently")
                     Result.failure()
                 }
             } finally {
                 if (deleteTempOnExit && tempFile.exists()) {
                     runCatching { tempFile.delete() }
                 }
-                runCatching { DownloadManager.Enqueuer.promoteNextQueued(applicationContext, jobDao) }
+                runCatching {
+                    DownloadManager.Enqueuer.promoteNextQueued(
+                        context = applicationContext,
+                        dao = jobDao,
+                        maxConcurrent = maxConcurrent,
+                        wifiOnly = wifiOnly,
+                        maxFileSizeMb = maxSizeMb,
+                    )
+                }
             }
         }
     }
 
+    private suspend fun tryRefreshSourceUrl(
+        registry: ProviderRegistry,
+        providerName: String,
+        sourceTrackId: String,
+    ): String? {
+        val type = runCatching { ProviderType.valueOf(providerName.uppercase()) }.getOrNull() ?: return null
+        val provider = registry.getProvider(type) ?: return null
+        val res = if (provider is AudioSourceProvider) {
+            provider.fetchFreshDownloadUrl(sourceTrackId)
+        } else {
+            provider.getDownloadUrl(sourceTrackId)
+        }
+        return (res as? FsxResult.Success)?.data
+    }
+
     private suspend fun handleMediaResponse(
-        jobId: String,
-        title: String,
-        artist: String,
-        album: String?,
-        previousEtag: String?,
+        corrId: String,
+        job: DownloadJobEntity,
         existingBytes: Long,
         maxBytes: Long,
-        attemptCount: Int,
         sourceUrl: String,
         tempFile: File,
         response: HttpResponse,
-        jobDao: dev.renomerx.fsx.core.database.dao.DownloadJobDao,
+        jobDao: DownloadJobDao,
         storageManager: FsxStorageManager,
         db: FsxDatabase,
+        orgMode: StorageOrganizationMode,
+        embedTags: Boolean,
         setKeepTemp: (Boolean) -> Unit,
     ): Result {
+        val jobId = job.id
         val status = response.status
         if (status == HttpStatusCode.TooManyRequests) {
-            throw DownloadWorkerException(ErrorCode.RATE_LIMITED, "Provider rate limit (HTTP 429)")
+            val retryAfter = response.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull()?.coerceIn(1L, 3600L)
+            throw DownloadWorkerException(
+                ErrorCode.RATE_LIMITED,
+                "Provider rate limit (HTTP 429)",
+                retryAfterSeconds = retryAfter,
+            )
         }
         if (status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden) {
             throw DownloadWorkerException(ErrorCode.UNAUTHORIZED, "Server rejected request (HTTP ${status.value})")
         }
         if (status == HttpStatusCode.NotFound || status == HttpStatusCode.Gone) {
-            throw DownloadWorkerException(ErrorCode.FILE_NOT_FOUND, "Remote media not found (HTTP ${status.value})")
+            throw DownloadWorkerException(ErrorCode.EXPIRED_URL, "Media URL expired or missing (HTTP ${status.value})")
         }
         if (status.value >= 500) {
             throw DownloadWorkerException(ErrorCode.PROVIDER_UNAVAILABLE, "Server error (HTTP ${status.value})")
@@ -293,14 +449,18 @@ class DownloadWorker(
         val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: -1L
         val etag = response.headers[HttpHeaders.ETag]
         val acceptRanges = response.headers[HttpHeaders.AcceptRanges]
+        val contentRange = response.headers[HttpHeaders.ContentRange]
 
         val isResuming = status == HttpStatusCode.PartialContent &&
             DownloadStateMachine.canResumeDownload(
                 existingTempBytes = existingBytes,
                 acceptRangesHeader = acceptRanges,
-                previousEtag = previousEtag,
+                previousEtag = job.etag,
                 currentEtag = etag,
+                contentRangeHeader = contentRange,
             )
+        val serverSupportsRange = (acceptRanges?.contains("bytes", ignoreCase = true) == true) &&
+            !etag.isNullOrBlank() && !etag.startsWith("W/")
 
         val baseOffset = if (isResuming) existingBytes else 0L
         val totalExpectedBytes = if (contentLength > 0L) baseOffset + contentLength else -1L
@@ -316,19 +476,18 @@ class DownloadWorker(
             throw DownloadWorkerException(ErrorCode.INSUFFICIENT_STORAGE, "Not enough free device storage")
         }
 
-        if (!etag.isNullOrBlank()) {
-            jobDao.updateTempInfo(jobId, etag, tempFile.absolutePath)
-        }
+        jobDao.updateTempInfo(jobId, etag ?: job.etag, tempFile.absolutePath, serverSupportsRange)
 
         val startTimeMs = System.currentTimeMillis()
         var lastUpdateMs = 0L
         var lastProgress = -1f
+        var smoothedSpeed = 0L
         var bytesWrittenTotal = baseOffset
 
         jobDao.updateProgress(
             id = jobId,
             status = DownloadJobState.DOWNLOADING.name,
-            progress = if (totalExpectedBytes > 0) baseOffset.toFloat() / totalExpectedBytes else 0f,
+            progress = if (totalExpectedBytes > 0) (baseOffset.toFloat() / totalExpectedBytes).coerceAtMost(0.88f) else 0f,
             done = baseOffset,
             total = totalExpectedBytes.coerceAtLeast(0L),
             speedBps = 0L,
@@ -359,9 +518,12 @@ class DownloadWorker(
                     bytesDownloaded = bytesWrittenTotal - baseOffset,
                     totalBytes = if (totalExpectedBytes > 0) totalExpectedBytes - baseOffset else 0L,
                     elapsedMs = now - startTimeMs,
+                    previousSmoothedSpeedBps = smoothedSpeed,
                 )
+                smoothedSpeed = metrics.speedBytesPerSec
+
                 val overallProgress = if (totalExpectedBytes > 0L) {
-                    (bytesWrittenTotal.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                    ((bytesWrittenTotal.toFloat() / totalExpectedBytes.toFloat()) * 0.88f).coerceIn(0f, 0.88f)
                 } else 0f
 
                 if (now - lastUpdateMs >= PROGRESS_THROTTLE_MS ||
@@ -379,24 +541,40 @@ class DownloadWorker(
                         etaSeconds = metrics.etaSeconds,
                         updatedAt = now,
                     )
+                    val pct = if (totalExpectedBytes > 0L) ((bytesWrittenTotal * 100L) / totalExpectedBytes).toInt() else -1
+                    runCatching {
+                        setForeground(
+                            createForegroundInfo(
+                                jobId = jobId,
+                                title = job.title,
+                                artist = job.artist,
+                                progressPct = pct,
+                                subtitle = if (totalExpectedBytes > 0L) {
+                                    "${bytesWrittenTotal.formatFileSize()} / ${totalExpectedBytes.formatFileSize()}"
+                                } else {
+                                    "${bytesWrittenTotal.formatFileSize()} downloaded"
+                                },
+                            )
+                        )
+                    }
                 }
             }
             fos.flush()
         }
 
         if (totalExpectedBytes > 0L && bytesWrittenTotal < totalExpectedBytes) {
-            setKeepTemp(true) // Allow next retry attempt to resume cleanly
+            setKeepTemp(true)
             throw DownloadWorkerException(
                 ErrorCode.NETWORK_ERROR,
                 "Transfer ended early ($bytesWrittenTotal / $totalExpectedBytes bytes)",
             )
         }
 
-        // VERIFYING stage
+        // VERIFYING_AUDIO stage
         jobDao.updateProgress(
             id = jobId,
-            status = DownloadJobState.VERIFYING.name,
-            progress = 0.96f,
+            status = DownloadJobState.VERIFYING_AUDIO.name,
+            progress = 0.90f,
             done = bytesWrittenTotal,
             total = bytesWrittenTotal,
             speedBps = 0L,
@@ -409,55 +587,227 @@ class DownloadWorker(
             is FsxResult.Loading -> throw DownloadWorkerException(ErrorCode.CORRUPT_MEDIA, "Verification incomplete")
         }
 
-        // IMPORTING stage: Scoped Storage publication + library scan
+        val inspectedBeforeTag = AudioMetadataEngine.inspectFile(
+            file = tempFile,
+            formatHint = validatedFormat.extension,
+            androidContext = applicationContext,
+        )
+        if (!inspectedBeforeTag.technical.isPlayableStream) {
+            throw DownloadWorkerException(ErrorCode.CORRUPT_MEDIA, "Downloaded file has no valid decodable audio stream.")
+        }
+
+        // Compute SHA-256 duplicate fingerprint on raw audio stream before metadata tagging
+        val rawSha256 = AudioMetadataEngine.computeSha256(tempFile)
+
+        // PROCESSING_METADATA stage
         jobDao.updateProgress(
             id = jobId,
-            status = DownloadJobState.IMPORTING.name,
-            progress = 0.99f,
+            status = DownloadJobState.PROCESSING_METADATA.name,
+            progress = 0.93f,
             done = bytesWrittenTotal,
             total = bytesWrittenTotal,
             speedBps = 0L,
             etaSeconds = 0,
         )
 
-        val publication = storageManager.publishAudioFile(
-            tempFile = tempFile,
-            title = title,
-            artist = artist,
-            album = album,
-            extension = validatedFormat.extension,
-            mimeType = validatedFormat.mimeType,
+        val fetchedArtwork = if (embedTags) {
+            AudioMetadataEngine.fetchAndValidateArtwork(
+                client = sharedClient,
+                artworkUrl = job.artworkUrl,
+                cacheDir = applicationContext.cacheDir,
+                androidContext = applicationContext,
+            )
+        } else null
+
+        val providerTags = AudioTagData(
+            title = job.title,
+            artist = job.artist,
+            album = job.album,
+            albumArtist = job.albumArtist,
+            trackNumber = job.trackNumber,
+            discNumber = job.discNumber,
+            year = job.releaseYear,
+            releaseDate = job.releaseDate,
+            genre = job.genre,
+            isrc = job.isrc,
+            recordingVersion = job.recordingVersion,
+            artwork = fetchedArtwork,
         )
 
-        try {
-            val scanner = MediaStoreScanner(
-                context = applicationContext,
-                songDao = db.songDao(),
-                albumDao = db.albumDao(),
-                artistDao = db.artistDao(),
-            )
-            scanner.scanSync()
-        } catch (e: Exception) {
-            Timber.w(e, "Post-download MediaStore reconciliation failed for $jobId")
+        val (mergedTags, provenance) = MetadataMerger.merge(
+            existing = inspectedBeforeTag.tags,
+            provider = providerTags,
+            providerLabel = job.provider,
+        )
+
+        var metadataIncomplete = false
+        if (embedTags) {
+            val tagOk = AudioMetadataEngine.writeTagsAndVerify(tempFile, validatedFormat.extension, mergedTags)
+            if (!tagOk) {
+                metadataIncomplete = true
+                Timber.w("[$corrId] Tag embedding/re-verify skipped for ${validatedFormat.extension}; preserving verified audio stream")
+            }
         }
+
+        val finalInspected = AudioMetadataEngine.inspectFile(
+            file = tempFile,
+            formatHint = validatedFormat.extension,
+            androidContext = applicationContext,
+        )
+        val finalSha256 = AudioMetadataEngine.computeSha256(tempFile)
+        val offlineArtFile = (mergedTags.artwork ?: finalInspected.tags.artwork)?.let { art ->
+            AudioMetadataEngine.saveArtworkToBoundedCache(
+                cacheDir = applicationContext.cacheDir,
+                key = job.artworkUrl ?: finalSha256,
+                bytes = art.bytes,
+            )
+        }
+
+        val finalTitle = mergedTags.title ?: job.title
+        val finalArtist = mergedTags.artist ?: job.artist
+        val finalAlbum = mergedTags.album ?: job.album
+
+        jobDao.updateEnrichedMetadata(
+            id = jobId,
+            title = finalTitle,
+            artist = finalArtist,
+            album = finalAlbum,
+            albumArtist = mergedTags.albumArtist,
+            trackNumber = mergedTags.trackNumber,
+            discNumber = mergedTags.discNumber,
+            releaseYear = mergedTags.year,
+            releaseDate = mergedTags.releaseDate,
+            genre = mergedTags.genre,
+            durationMs = finalInspected.technical.durationMs ?: job.durationMs,
+            isrc = mergedTags.isrc,
+            artworkUrl = offlineArtFile?.let { Uri.fromFile(it).toString() } ?: job.artworkUrl,
+            metadataIncomplete = metadataIncomplete,
+            provenance = provenance,
+        )
+
+        // SAVING stage: Scoped Storage atomic publication into Music/FSX/...
+        jobDao.updateProgress(
+            id = jobId,
+            status = DownloadJobState.SAVING.name,
+            progress = 0.96f,
+            done = tempFile.length(),
+            total = tempFile.length(),
+            speedBps = 0L,
+            etaSeconds = 0,
+        )
+
+        val publication = storageManager.publishAudioFile(
+            tempFile = tempFile,
+            title = finalTitle,
+            artist = finalArtist,
+            album = finalAlbum,
+            albumArtist = mergedTags.albumArtist,
+            trackNumber = mergedTags.trackNumber,
+            year = mergedTags.year,
+            genre = mergedTags.genre,
+            durationMs = finalInspected.technical.durationMs ?: job.durationMs,
+            extension = validatedFormat.extension,
+            mimeType = validatedFormat.mimeType,
+            organizationMode = orgMode,
+        )
+
+        jobDao.updatePublicationCheckpoint(
+            id = jobId,
+            checkpoint = "PUBLISHED",
+            mediaStoreUri = publication.mediaStoreUri,
+            outputPath = publication.displayPath,
+            sha256 = finalSha256.ifBlank { rawSha256 },
+        )
+
+        // IMPORTING stage: Immediate incremental Room/MediaStore synchronization
+        jobDao.updateProgress(
+            id = jobId,
+            status = DownloadJobState.IMPORTING.name,
+            progress = 0.99f,
+            done = publication.byteSize,
+            total = publication.byteSize,
+            speedBps = 0L,
+            etaSeconds = 0,
+        )
+
+        IncrementalLibrarySynchronizer.upsertPublishedTrack(
+            context = applicationContext,
+            db = db,
+            publication = publication,
+            inspected = finalInspected,
+            tags = mergedTags,
+            providerName = job.provider,
+            sourceTrackId = job.sourceTrackId,
+            contentSha256 = finalSha256,
+            offlineArtworkPath = offlineArtFile?.absolutePath,
+        )
+
+        jobDao.updatePublicationCheckpoint(
+            id = jobId,
+            checkpoint = "SYNCED",
+            mediaStoreUri = publication.mediaStoreUri,
+            outputPath = publication.displayPath,
+            sha256 = finalSha256,
+        )
 
         jobDao.updateStatus(
             id = jobId,
             status = DownloadJobState.COMPLETED.name,
             time = System.currentTimeMillis(),
             path = publication.displayPath,
-            error = null,
-            errorCode = null,
+            error = if (metadataIncomplete) "Saved audio; optional tag embedding incomplete" else null,
+            errorCode = if (metadataIncomplete) ErrorCode.METADATA_FAILED.name else null,
             mediaStoreUri = publication.mediaStoreUri,
             mimeType = validatedFormat.mimeType,
             fileFormat = validatedFormat.extension,
         )
-        Timber.d("Download COMPLETED [$jobId]: ${publication.displayPath} (${validatedFormat.extension})")
+        Timber.i("[$corrId] Download COMPLETED [$jobId]: ${publication.displayPath} (${validatedFormat.extension})")
         return Result.success()
+    }
+
+    private fun createForegroundInfo(
+        jobId: String,
+        title: String,
+        artist: String,
+        progressPct: Int,
+        subtitle: String,
+    ): ForegroundInfo {
+        ensureNotificationChannel()
+        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("$title — $artist")
+            .setContentText(subtitle)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .setProgress(100, progressPct.coerceIn(0, 100), progressPct < 0)
+            .build()
+
+        val notifId = (jobId.hashCode() and 0x7FFFFFFF).coerceAtLeast(1000)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(notifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(notifId, notification)
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        val mgr = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (mgr.getNotificationChannel(CHANNEL_ID) == null) {
+            mgr.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "FSX Music Downloads",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "Shows progress for active FSX music downloads"
+                }
+            )
+        }
     }
 }
 
 private class DownloadWorkerException(
     val code: ErrorCode,
     message: String,
+    val retryAfterSeconds: Long? = null,
 ) : Exception(message)

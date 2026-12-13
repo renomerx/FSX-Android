@@ -180,6 +180,14 @@ class PlaylistRepositoryTest {
         override suspend fun getAllSongsSync(): List<SongEntity> = state.value.filter { !it.isHidden && it.isAvailable }
         override fun getAllSongsIncludingUnavailableSync(): List<SongEntity> = state.value
         override suspend fun getSongById(id: Long): SongEntity? = state.value.firstOrNull { it.id == id }
+        override fun findByContentUriSync(contentUri: String): SongEntity? = state.value.firstOrNull { it.contentUri == contentUri }
+        override fun findByContentSha256Sync(sha256: String): SongEntity? = state.value.firstOrNull { it.contentSha256 == sha256 && it.isAvailable }
+        override suspend fun findByIsrc(isrc: String): SongEntity? = state.value.firstOrNull { it.isrc == isrc && it.isAvailable }
+        override suspend fun findByTitleAndArtist(title: String, artist: String): SongEntity? =
+            state.value.firstOrNull { it.title.equals(title, true) && it.artistName.equals(artist, true) && it.isAvailable }
+        override suspend fun findBySourceTrack(provider: String, sourceTrackId: String): SongEntity? =
+            state.value.firstOrNull { it.sourceProvider == provider && it.sourceTrackId == sourceTrackId && it.isAvailable }
+        override fun upsertSingleSync(song: SongEntity) = insertAllSync(listOf(song))
         override fun observeSongById(id: Long): Flow<SongEntity?> = state.map { it.firstOrNull { s -> s.id == id } }
         override suspend fun getSongsByIds(ids: List<Long>): List<SongEntity> = state.value.filter { it.id in ids }
         override fun getSongCount(): Flow<Int> = getAllSongs().map { it.size }
