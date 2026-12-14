@@ -24,6 +24,11 @@ import dev.renomerx.fsx.core.database.entity.DownloadJobEntity
 import dev.renomerx.fsx.core.datastore.DuplicatePolicy
 import dev.renomerx.fsx.core.datastore.FsxPreferences
 import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
+import dev.renomerx.fsx.core.provider.ExternalTrackIdentifier
+import dev.renomerx.fsx.core.provider.NoBundledExtractionRuntime
+import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
+import dev.renomerx.fsx.core.provider.ProviderType
+import dev.renomerx.fsx.core.provider.SpotifyLinkParser
 import dev.renomerx.fsx.core.scanner.metadata.AudioMetadataEngine
 import dev.renomerx.fsx.core.scanner.metadata.AudioTagData
 import dev.renomerx.fsx.core.scanner.metadata.MetadataMerger
@@ -58,6 +63,9 @@ data class DownloadRequest(
     val recordingVersion: String? = null,
     val maxFileSizeMb: Int? = null,
     val allowDuplicate: Boolean = false,
+    val executionBackend: String? = null,
+    val selectedFormatId: String? = null,
+    val sourcePlatform: String? = null,
 )
 
 interface DownloadRepository {
@@ -83,6 +91,7 @@ class DownloadManager @Inject constructor(
     private val database: FsxDatabase,
     private val storageManager: FsxStorageManager,
     private val preferences: FsxPreferences,
+    private val extractionAdapter: PermittedExtractionAdapter = NoBundledExtractionRuntime,
 ) : DownloadRepository {
 
     companion object {
@@ -163,7 +172,21 @@ class DownloadManager @Inject constructor(
         val maxSizeMb = request.maxFileSizeMb ?: preferences.maxDownloadSizeMb.first()
         val convertToMp3 = preferences.convertToMp3Enabled.first() && !preferences.preserveOriginalAudioFormat.first()
         val targetBitrate = if (convertToMp3) preferences.mp3BitrateKbps.first() else null
-        val procMode = if (convertToMp3) "CONVERT_MP3" else "PRESERVE_ORIGINAL"
+        val prefContainer = preferences.preferredAudioContainer.first().name
+        val procMode = when {
+            convertToMp3 || prefContainer == "MP3" -> "CONVERT_MP3"
+            prefContainer == "M4A_AAC" -> "CONVERT_M4A"
+            prefContainer == "OPUS" -> "CONVERT_OPUS"
+            else -> "PRESERVE_ORIGINAL"
+        }
+        val backend = request.executionBackend ?: if (
+            request.providerName == ProviderType.EXTRACTOR.name ||
+            SpotifyLinkParser.parse(request.downloadUrl) is ExternalTrackIdentifier.SupportedMediaUrl
+        ) {
+            "YTDLP_EXTRACTOR"
+        } else {
+            "HTTP"
+        }
 
         downloadJobDao.insert(
             DownloadJobEntity(
@@ -195,6 +218,10 @@ class DownloadManager @Inject constructor(
                 correlationId = corrId,
                 processingMode = procMode,
                 targetMp3BitrateKbps = targetBitrate,
+                executionBackend = backend,
+                selectedFormatId = request.selectedFormatId,
+                preferredContainer = prefContainer,
+                sourcePlatform = request.sourcePlatform,
             )
         )
 
@@ -216,6 +243,7 @@ class DownloadManager @Inject constructor(
                 code = ErrorCode.UNSUPPORTED_TRACK,
             )
         }
+        extractionAdapter.cancelExtraction(jobId)
         WorkManager.getInstance(context).cancelUniqueWork("fsx_download_$jobId")
         downloadJobDao.updateProgress(
             id = jobId,
@@ -295,6 +323,7 @@ class DownloadManager @Inject constructor(
     }
 
     override suspend fun cancelJob(jobId: String) {
+        extractionAdapter.cancelExtraction(jobId)
         WorkManager.getInstance(context).cancelUniqueWork("fsx_download_$jobId")
         val job = downloadJobDao.getJobById(jobId)
         job?.tempPath?.let { path ->
@@ -315,6 +344,7 @@ class DownloadManager @Inject constructor(
         val job = downloadJobDao.getJobById(jobId)
         val state = job?.status?.let(DownloadJobState::fromRaw)
         if (state?.isActive == true) {
+            extractionAdapter.cancelExtraction(jobId)
             WorkManager.getInstance(context).cancelUniqueWork("fsx_download_$jobId")
         }
         job?.tempPath?.let { path -> runCatching { File(path).delete() } }

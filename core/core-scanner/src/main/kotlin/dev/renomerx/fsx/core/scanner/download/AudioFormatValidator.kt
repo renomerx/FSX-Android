@@ -100,7 +100,7 @@ object AudioFormatValidator {
         mimeToFormat(cleanMime)?.let { return FsxResult.Success(it) }
 
         val extHint = urlHint?.substringBefore('?')?.substringBefore('#')?.substringAfterLast('.', "")?.lowercase()
-        if (extHint in setOf("mp3", "flac", "m4a", "ogg", "opus", "wav", "aac")) {
+        if (extHint in setOf("mp3", "flac", "m4a", "ogg", "opus", "wav", "aac", "webm")) {
             return mimeToFormat(extensionToMime(extHint!!))?.let { FsxResult.Success(it) }
                 ?: FsxResult.Error("Unsupported audio format", code = ErrorCode.INVALID_FORMAT)
         }
@@ -166,6 +166,14 @@ object AudioFormatValidator {
             return ValidatedAudioFormat("wav", "audio/wav")
         }
 
+        // WebM / Matroska (EBML header: 1A 45 DF A3)
+        if (b.size >= 4 &&
+            b[0] == 0x1A.toByte() && b[1] == 0x45.toByte() &&
+            b[2] == 0xDF.toByte() && b[3] == 0xA3.toByte()
+        ) {
+            return ValidatedAudioFormat("webm", "audio/webm")
+        }
+
         // MP3 with ID3v2 header
         if (b.size >= 3 && b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte()) {
             return ValidatedAudioFormat("mp3", "audio/mpeg")
@@ -192,6 +200,7 @@ object AudioFormatValidator {
         "audio/opus" -> ValidatedAudioFormat("opus", "audio/opus")
         "audio/wav", "audio/x-wav", "audio/wave" -> ValidatedAudioFormat("wav", "audio/wav")
         "audio/aac", "audio/aacp" -> ValidatedAudioFormat("aac", "audio/aac")
+        "audio/webm", "video/webm" -> ValidatedAudioFormat("webm", "audio/webm")
         else -> null
     }
 
@@ -203,6 +212,7 @@ object AudioFormatValidator {
         "opus" -> "audio/opus"
         "wav" -> "audio/wav"
         "aac" -> "audio/aac"
+        "webm" -> "audio/webm"
         else -> ""
     }
 }

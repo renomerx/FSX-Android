@@ -35,8 +35,12 @@ import dev.renomerx.fsx.core.datastore.ArtworkQualityPreference
 import dev.renomerx.fsx.core.datastore.FsxPreferences
 import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
 import dev.renomerx.fsx.core.provider.AudioSourceProvider
+import dev.renomerx.fsx.core.provider.ExternalTrackIdentifier
+import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
 import dev.renomerx.fsx.core.provider.ProviderRegistry
 import dev.renomerx.fsx.core.provider.ProviderType
+import dev.renomerx.fsx.core.provider.SpotifyLinkParser
+import dev.renomerx.fsx.core.provider.RuntimeInitState
 import dev.renomerx.fsx.core.scanner.metadata.AudioMetadataEngine
 import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingEngine
 import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingMode
@@ -54,10 +58,14 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
@@ -67,6 +75,7 @@ import java.io.FileOutputStream
 @InstallIn(SingletonComponent::class)
 interface DownloadWorkerEntryPoint {
     fun providerRegistry(): ProviderRegistry
+    fun extractionAdapter(): PermittedExtractionAdapter
     fun preferences(): FsxPreferences
     fun database(): FsxDatabase
     fun storageManager(): FsxStorageManager
@@ -112,6 +121,7 @@ class DownloadWorker(
         val storageManager = ep?.storageManager() ?: FsxStorageManager(applicationContext)
         val prefs = ep?.preferences()
         val registry = ep?.providerRegistry()
+        val extractionAdapter = ep?.extractionAdapter()
 
         val job = jobDao.getJobById(jobId) ?: run {
             Timber.e("Download job $jobId not found")
@@ -233,11 +243,45 @@ class DownloadWorker(
         val wifiOnly = runCatching { prefs?.wifiOnlyDownloads?.first() }.getOrNull() ?: false
 
         var processedTempFile: File? = null
+        var ytdlStageDir: File? = null
 
         return withContext(Dispatchers.IO) {
             var deleteTempOnExit = true
             var urlRefreshTried = false
             try {
+                val useExtractor = (job.executionBackend == "YTDLP_EXTRACTOR") ||
+                    (job.provider == ProviderType.EXTRACTOR.name) ||
+                    (SpotifyLinkParser.parse(initialUrl) is ExternalTrackIdentifier.SupportedMediaUrl)
+
+                if (useExtractor) {
+                    if (extractionAdapter == null) {
+                        throw DownloadWorkerException(
+                            ErrorCode.RUNTIME_NOT_READY,
+                            "Extraction runtime is unavailable in this worker.",
+                        )
+                    }
+                    val stageDir = File(tempFile.parentFile, "ytdl_$jobId").apply { mkdirs() }
+                    ytdlStageDir = stageDir
+                    return@withContext executeExtractorAcquisition(
+                        corrId = corrId,
+                        claimedAttempt = nextAttempt,
+                        job = job,
+                        sourceUrl = initialUrl,
+                        stageDir = stageDir,
+                        extractionAdapter = extractionAdapter,
+                        jobDao = jobDao,
+                        storageManager = storageManager,
+                        db = db,
+                        orgMode = orgMode,
+                        embedTags = embedTags && autoEnrichMetadata,
+                        artworkQuality = artworkQuality,
+                        autoLibrarySync = autoLibrarySync,
+                        notificationsEnabled = notificationsEnabled,
+                        maxBytes = maxBytes,
+                        onProcessedFileCreated = { processedTempFile = it },
+                    )
+                }
+
                 var targetUrl = initialUrl
                 var redirectsRemaining = UrlSecurityValidator.MAX_REDIRECT_HOPS
                 var finalResult: Result? = null
@@ -309,6 +353,7 @@ class DownloadWorker(
                             sourceUrl = targetUrl,
                             tempFile = tempFile,
                             response = response,
+                            extractionAdapter = extractionAdapter,
                             jobDao = jobDao,
                             storageManager = storageManager,
                             db = db,
@@ -326,6 +371,7 @@ class DownloadWorker(
 
                 finalResult ?: Result.failure()
             } catch (ce: CancellationException) {
+                extractionAdapter?.cancelExtraction(jobId)
                 if (isStopped) {
                     val refreshed = jobDao.getJobById(jobId)
                     val st = refreshed?.status?.let(DownloadJobState::fromRaw)
@@ -400,6 +446,9 @@ class DownloadWorker(
                 if (deleteTempOnExit && tempFile.exists()) {
                     runCatching { tempFile.delete() }
                 }
+                if (deleteTempOnExit) {
+                    ytdlStageDir?.let { dir -> runCatching { dir.deleteRecursively() } }
+                }
                 processedTempFile?.takeIf { it.exists() }?.let { pf ->
                     runCatching { pf.delete() }
                 }
@@ -431,6 +480,146 @@ class DownloadWorker(
         return (res as? FsxResult.Success)?.data
     }
 
+    private suspend fun executeExtractorAcquisition(
+        corrId: String,
+        claimedAttempt: Int,
+        job: DownloadJobEntity,
+        sourceUrl: String,
+        stageDir: File,
+        extractionAdapter: PermittedExtractionAdapter,
+        jobDao: DownloadJobDao,
+        storageManager: FsxStorageManager,
+        db: FsxDatabase,
+        orgMode: StorageOrganizationMode,
+        embedTags: Boolean,
+        artworkQuality: ArtworkQualityPreference,
+        autoLibrarySync: Boolean,
+        notificationsEnabled: Boolean,
+        maxBytes: Long,
+        onProcessedFileCreated: (File) -> Unit,
+    ): Result {
+        val jobId = job.id
+        jobDao.updateProgress(
+            id = jobId,
+            status = DownloadJobState.RESOLVING_AUDIO.name,
+            progress = 0.05f,
+            done = 0L,
+            total = 0L,
+            speedBps = 0L,
+            etaSeconds = null,
+        )
+        val diag = extractionAdapter.ensureInitialized()
+        if (diag.initState != RuntimeInitState.READY) {
+            throw DownloadWorkerException(
+                ErrorCode.RUNTIME_NOT_READY,
+                diag.statusMessage.ifBlank { "Extraction runtime is unavailable." },
+            )
+        }
+
+        if (!storageManager.hasSufficientSpace(requiredBytes = 8L * 1024L * 1024L)) {
+            throw DownloadWorkerException(
+                ErrorCode.INSUFFICIENT_STORAGE,
+                "Insufficient storage space to extract '${job.title}'.",
+            )
+        }
+
+        val startTimeMs = System.currentTimeMillis()
+        var lastUpdateMs = 0L
+        var lastProgress = -1f
+        val targetContainer = job.preferredContainer ?: "ORIGINAL_BEST"
+        val progressScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val extResult = try {
+            extractionAdapter.downloadExtractedAudio(
+                jobId = jobId,
+                targetUrl = sourceUrl,
+                stagingDirPath = stageDir.absolutePath,
+                preferredFormatId = job.selectedFormatId,
+                convertToMp3 = false, // Conversion & bitrate upscaling rules handled uniformly by AudioProcessingEngine
+                targetMp3BitrateKbps = job.targetMp3BitrateKbps ?: 192,
+                preferredContainer = targetContainer,
+            ) { frac, dlBytes, totBytes, speedBps, etaSec, statusLine ->
+                val now = System.currentTimeMillis()
+                val mappedProgress = (frac * 0.86f).coerceIn(0.05f, 0.88f)
+                if (now - lastUpdateMs >= PROGRESS_THROTTLE_MS || (mappedProgress - lastProgress) >= PROGRESS_MIN_DELTA) {
+                    lastUpdateMs = now
+                    lastProgress = mappedProgress
+                    val estDone = dlBytes ?: 0L
+                    val estTotal = totBytes ?: 0L
+                    val calcSpeed = speedBps ?: DownloadStateMachine.computeMetrics(
+                        bytesDownloaded = estDone,
+                        totalBytes = estTotal,
+                        elapsedMs = now - startTimeMs,
+                    ).speedBytesPerSec
+                    progressScope.launch {
+                        runCatching {
+                            jobDao.updateProgress(
+                                id = jobId,
+                                status = DownloadJobState.DOWNLOADING.name,
+                                progress = mappedProgress,
+                                done = estDone,
+                                total = estTotal,
+                                speedBps = calcSpeed,
+                                etaSeconds = etaSec,
+                                updatedAt = now,
+                            )
+                        }
+                    }
+                    if (notificationsEnabled) {
+                        val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                        runCatching {
+                            setForegroundAsync(
+                                createForegroundInfo(
+                                    jobId = jobId,
+                                    title = job.title,
+                                    artist = job.artist,
+                                    progressPct = pct,
+                                    subtitle = statusLine.lineSequence().firstOrNull()?.take(48)
+                                        ?: "${job.sourcePlatform ?: "Extractor"} $pct%",
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        } finally {
+            progressScope.cancel()
+        }
+
+        val downloaded = when (extResult) {
+            is FsxResult.Success -> extResult.data
+            is FsxResult.Error -> throw DownloadWorkerException(extResult.code, extResult.message, extResult.retryAfterSeconds)
+            is FsxResult.Loading -> throw DownloadWorkerException(ErrorCode.EXTRACTION_FAILED, "Extraction incomplete")
+        }
+
+        val extractedFile = File(downloaded.outputFilePath)
+        if (!extractedFile.exists() || extractedFile.length() > maxBytes) {
+            throw DownloadWorkerException(
+                ErrorCode.INVALID_FORMAT,
+                "Extracted file is missing or exceeds configured size limit.",
+            )
+        }
+
+        return verifyProcessTagPublishAndSync(
+            corrId = corrId,
+            claimedAttempt = claimedAttempt,
+            job = job,
+            sourceUrl = sourceUrl,
+            audioFile = extractedFile,
+            reportedMime = downloaded.mimeType,
+            bytesWrittenTotal = extractedFile.length(),
+            extractionAdapter = extractionAdapter,
+            jobDao = jobDao,
+            storageManager = storageManager,
+            db = db,
+            orgMode = orgMode,
+            embedTags = embedTags,
+            artworkQuality = artworkQuality,
+            autoLibrarySync = autoLibrarySync,
+            onProcessedFileCreated = onProcessedFileCreated,
+        )
+    }
+
     private suspend fun handleMediaResponse(
         corrId: String,
         claimedAttempt: Int,
@@ -440,6 +629,7 @@ class DownloadWorker(
         sourceUrl: String,
         tempFile: File,
         response: HttpResponse,
+        extractionAdapter: PermittedExtractionAdapter?,
         jobDao: DownloadJobDao,
         storageManager: FsxStorageManager,
         db: FsxDatabase,
@@ -608,6 +798,45 @@ class DownloadWorker(
             )
         }
 
+        return verifyProcessTagPublishAndSync(
+            corrId = corrId,
+            claimedAttempt = claimedAttempt,
+            job = job,
+            sourceUrl = sourceUrl,
+            audioFile = tempFile,
+            reportedMime = reportedMime,
+            bytesWrittenTotal = bytesWrittenTotal,
+            extractionAdapter = extractionAdapter,
+            jobDao = jobDao,
+            storageManager = storageManager,
+            db = db,
+            orgMode = orgMode,
+            embedTags = embedTags,
+            artworkQuality = artworkQuality,
+            autoLibrarySync = autoLibrarySync,
+            onProcessedFileCreated = onProcessedFileCreated,
+        )
+    }
+
+    private suspend fun verifyProcessTagPublishAndSync(
+        corrId: String,
+        claimedAttempt: Int,
+        job: DownloadJobEntity,
+        sourceUrl: String,
+        audioFile: File,
+        reportedMime: String?,
+        bytesWrittenTotal: Long,
+        extractionAdapter: PermittedExtractionAdapter?,
+        jobDao: DownloadJobDao,
+        storageManager: FsxStorageManager,
+        db: FsxDatabase,
+        orgMode: StorageOrganizationMode,
+        embedTags: Boolean,
+        artworkQuality: ArtworkQualityPreference,
+        autoLibrarySync: Boolean,
+        onProcessedFileCreated: (File) -> Unit,
+    ): Result {
+        val jobId = job.id
         // Guard against stale superseded worker
         if (jobDao.getJobById(jobId)?.attemptCount != claimedAttempt) {
             Timber.w("[$corrId] Stale worker stopping before verification")
@@ -625,14 +854,14 @@ class DownloadWorker(
             etaSeconds = 0,
         )
 
-        val validatedFormat = when (val inspection = AudioFormatValidator.inspectFile(tempFile, reportedMime, sourceUrl)) {
+        val validatedFormat = when (val inspection = AudioFormatValidator.inspectFile(audioFile, reportedMime, sourceUrl)) {
             is FsxResult.Success -> inspection.data
             is FsxResult.Error -> throw DownloadWorkerException(inspection.code, inspection.message)
             is FsxResult.Loading -> throw DownloadWorkerException(ErrorCode.CORRUPT_MEDIA, "Verification incomplete")
         }
 
         val inspectedBeforeProcess = AudioMetadataEngine.inspectFile(
-            file = tempFile,
+            file = audioFile,
             formatHint = validatedFormat.extension,
             androidContext = applicationContext,
         )
@@ -640,33 +869,42 @@ class DownloadWorker(
             throw DownloadWorkerException(ErrorCode.CORRUPT_MEDIA, "Downloaded file has no valid decodable audio stream.")
         }
 
-        val rawSha256 = AudioMetadataEngine.computeSha256(tempFile)
+        val rawSha256 = AudioMetadataEngine.computeSha256(audioFile)
 
-        // PROCESSING_AUDIO stage (preserves original stream by default or converts to MP3 cleanly)
+        // PROCESSING_AUDIO stage (preserves original stream by default or converts cleanly)
         jobDao.updateProgress(
             id = jobId,
             status = DownloadJobState.PROCESSING_AUDIO.name,
             progress = 0.90f,
-            done = tempFile.length(),
-            total = tempFile.length(),
+            done = audioFile.length(),
+            total = audioFile.length(),
             speedBps = 0L,
             etaSeconds = 0,
         )
 
-        val procMode = if (job.processingMode == "CONVERT_MP3") {
-            AudioProcessingMode.ConvertToMp3(job.targetMp3BitrateKbps ?: 192)
-        } else {
-            AudioProcessingMode.PreserveOriginal
+        val procMode = when (job.processingMode) {
+            "CONVERT_MP3" -> AudioProcessingMode.ConvertToMp3(job.targetMp3BitrateKbps ?: 192)
+            "CONVERT_M4A" -> AudioProcessingMode.ConvertContainer("m4a", job.targetMp3BitrateKbps ?: 192)
+            "CONVERT_OPUS" -> AudioProcessingMode.ConvertContainer("opus", 160)
+            else -> AudioProcessingMode.PreserveOriginal
         }
+
+        val ffmpegBridge: (suspend (File, File, String, Int) -> FsxResult<Unit>)? =
+            extractionAdapter?.let { adapter ->
+                { input, output, ext, br ->
+                    adapter.transcodeAudioWithFfmpeg(jobId, input.absolutePath, output.absolutePath, ext, br)
+                }
+            }
 
         val processedOutcome = when (
             val procRes = AudioProcessingEngine.processAudio(
                 jobId = jobId,
-                inputFile = tempFile,
+                inputFile = audioFile,
                 inputExtension = validatedFormat.extension,
                 inputMimeType = validatedFormat.mimeType,
                 mode = procMode,
                 androidContext = applicationContext,
+                ffmpegTranscoder = ffmpegBridge,
             )
         ) {
             is FsxResult.Success -> procRes.data
@@ -675,7 +913,7 @@ class DownloadWorker(
         }
 
         val workAudioFile = processedOutcome.outputFile
-        if (workAudioFile.absolutePath != tempFile.absolutePath) {
+        if (workAudioFile.absolutePath != audioFile.absolutePath) {
             onProcessedFileCreated(workAudioFile)
         }
         val finalExtension = processedOutcome.outputExtension

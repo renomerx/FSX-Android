@@ -60,4 +60,8 @@ data class DownloadJobEntity(
     @ColumnInfo(name = "processing_mode") val processingMode: String? = null,
     @ColumnInfo(name = "target_mp3_bitrate_kbps") val targetMp3BitrateKbps: Int? = null,
     @ColumnInfo(name = "processing_summary") val processingSummary: String? = null,
+    @ColumnInfo(name = "execution_backend") val executionBackend: String? = null,
+    @ColumnInfo(name = "selected_format_id") val selectedFormatId: String? = null,
+    @ColumnInfo(name = "preferred_container") val preferredContainer: String? = null,
+    @ColumnInfo(name = "source_platform") val sourcePlatform: String? = null,
 )

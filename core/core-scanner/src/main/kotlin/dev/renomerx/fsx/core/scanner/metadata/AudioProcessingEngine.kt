@@ -47,6 +47,7 @@ import java.nio.ByteOrder
 sealed interface AudioProcessingMode {
     data object PreserveOriginal : AudioProcessingMode
     data class ConvertToMp3(val targetBitrateKbps: Int = 192) : AudioProcessingMode
+    data class ConvertContainer(val targetExtension: String, val targetBitrateKbps: Int = 192) : AudioProcessingMode
 }
 
 data class AudioProcessingCapabilities(
@@ -170,6 +171,7 @@ object AudioProcessingEngine {
         mode: AudioProcessingMode,
         androidContext: Context? = null,
         availableFreeBytesProvider: () -> Long = { inputFile.parentFile?.usableSpace ?: Long.MAX_VALUE },
+        ffmpegTranscoder: (suspend (input: File, output: File, targetExt: String, bitrateKbps: Int) -> FsxResult<Unit>)? = null,
     ): FsxResult<AudioProcessingResult> {
         currentCoroutineContext().ensureActive()
 
@@ -188,6 +190,60 @@ object AudioProcessingEngine {
         val cleanExt = inputExtension.lowercase()
 
         if (mode is AudioProcessingMode.PreserveOriginal) {
+            return FsxResult.Success(
+                AudioProcessingResult(
+                    outputFile = inputFile,
+                    outputExtension = cleanExt,
+                    outputMimeType = inputMimeType,
+                    converted = false,
+                    processingSummary = "Preserved original ${cleanExt.uppercase()} stream",
+                    inspected = initialInspected,
+                )
+            )
+        }
+
+        if (mode is AudioProcessingMode.ConvertContainer) {
+            val targetExt = mode.targetExtension.lowercase()
+            if (cleanExt == targetExt) {
+                return FsxResult.Success(
+                    AudioProcessingResult(
+                        outputFile = inputFile,
+                        outputExtension = cleanExt,
+                        outputMimeType = inputMimeType,
+                        converted = false,
+                        processingSummary = "Preserved original ${cleanExt.uppercase()} stream",
+                        inspected = initialInspected,
+                    )
+                )
+            }
+            if (ffmpegTranscoder != null) {
+                val outFile = File(inputFile.parentFile, "${jobId}_processed.$targetExt")
+                if (outFile.exists()) outFile.delete()
+                val txRes = ffmpegTranscoder(inputFile, outFile, targetExt, mode.targetBitrateKbps)
+                if (txRes is FsxResult.Success) {
+                    val verified = AudioMetadataEngine.inspectFile(outFile, targetExt, androidContext)
+                    if (verified.technical.isPlayableStream && outFile.length() > 512L) {
+                        val outMime = when (targetExt) {
+                            "m4a", "aac" -> "audio/mp4"
+                            "opus" -> "audio/opus"
+                            "ogg" -> "audio/ogg"
+                            else -> "audio/mpeg"
+                        }
+                        return FsxResult.Success(
+                            AudioProcessingResult(
+                                outputFile = outFile,
+                                outputExtension = targetExt,
+                                outputMimeType = outMime,
+                                converted = true,
+                                processingSummary = "Transcoded ${cleanExt.uppercase()} -> ${targetExt.uppercase()} (${mode.targetBitrateKbps}kbps)",
+                                inspected = verified,
+                            )
+                        )
+                    }
+                    outFile.delete()
+                }
+            }
+            // Safe fallback: preserve original verified audio stream cleanly instead of failing
             return FsxResult.Success(
                 AudioProcessingResult(
                     outputFile = inputFile,
@@ -239,15 +295,23 @@ object AudioProcessingEngine {
         if (outFile.exists()) outFile.delete()
 
         return try {
-            val encodeRes = if (cleanExt == "wav") {
+            var encodeRes = if (cleanExt == "wav") {
                 transcodeWavFileToMp3(inputFile, outFile, targetBitrate)
             } else if (androidContext != null) {
                 transcodeWithAndroidMediaCodecToMp3(inputFile, outFile, targetBitrate)
+            } else if (ffmpegTranscoder != null) {
+                ffmpegTranscoder(inputFile, outFile, "mp3", targetBitrate)
             } else {
                 return FsxResult.Error(
-                    message = "Compressed format '$cleanExt' decoding requires Android MediaCodec on device.",
+                    message = "Compressed format '$cleanExt' decoding requires Android MediaCodec or FFmpeg on device.",
                     code = ErrorCode.UNSUPPORTED_TRACK,
                 )
+            }
+
+            if (encodeRes is FsxResult.Error && ffmpegTranscoder != null) {
+                Timber.w("Native MediaCodec MP3 conversion failed (${encodeRes.message}); falling back to FFmpeg")
+                outFile.delete()
+                encodeRes = ffmpegTranscoder(inputFile, outFile, "mp3", targetBitrate)
             }
 
             if (encodeRes is FsxResult.Error) {
