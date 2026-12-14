@@ -8,8 +8,7 @@ import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
-import dagger.multibindings.IntoSet
-import dev.renomerx.fsx.core.provider.MusicProvider
+import dev.renomerx.fsx.core.provider.CatalogMetadataSource
 import javax.inject.Singleton
 
 @Module
@@ -17,7 +16,6 @@ import javax.inject.Singleton
 abstract class ItunesProviderModule {
 
     @Binds
-    @IntoSet
     @Singleton
-    abstract fun bindItunesMetadataProvider(provider: ItunesMetadataProvider): MusicProvider
+    abstract fun bindCatalogMetadataSource(provider: ItunesMetadataProvider): CatalogMetadataSource
 }

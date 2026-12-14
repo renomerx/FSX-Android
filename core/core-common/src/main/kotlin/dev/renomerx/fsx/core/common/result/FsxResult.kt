@@ -83,7 +83,8 @@ enum class ErrorCode {
     METADATA_FAILED,
     INVALID_ARTWORK,
     DUPLICATE_DOWNLOAD,
-    INTERRUPTED_IMPORT;
+    INTERRUPTED_IMPORT,
+    PROCESSING_FAILED;
 
     val isRetryable: Boolean
         get() = when (this) {
@@ -110,6 +111,7 @@ enum class ErrorCode {
             INVALID_ARTWORK,
             DUPLICATE_DOWNLOAD,
             INTERRUPTED_IMPORT,
+            PROCESSING_FAILED,
             UNKNOWN -> false
         }
 
@@ -142,6 +144,7 @@ enum class ErrorCode {
             INVALID_ARTWORK -> cleanDetail ?: "Cover artwork failed validation and was omitted."
             DUPLICATE_DOWNLOAD -> cleanDetail ?: "This recording is already in your library or active download queue."
             INTERRUPTED_IMPORT -> cleanDetail ?: "Previous file import was interrupted and can be resumed or reconciled."
+            PROCESSING_FAILED -> cleanDetail ?: "Audio processing failed; try preserving original format."
             UNKNOWN -> cleanDetail ?: "Something went wrong. Please try again."
         }
     }

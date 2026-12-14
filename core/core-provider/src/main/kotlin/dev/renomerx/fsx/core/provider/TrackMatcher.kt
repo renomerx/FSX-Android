@@ -5,10 +5,12 @@
 package dev.renomerx.fsx.core.provider
 
 import dev.renomerx.fsx.core.common.extensions.normalizeForSearch
+import java.text.Normalizer
 import kotlin.math.abs
 
 enum class MatchConfidence {
     EXACT_ISRC,
+    EXACT_ID,
     HIGH,
     MEDIUM,
     LOW,
@@ -17,13 +19,26 @@ enum class MatchConfidence {
     UNVERIFIED,
 }
 
+data class TrackMatchWeights(
+    val titleWeight: Float = 0.48f,
+    val artistWeight: Float = 0.34f,
+    val durationWeight: Float = 0.12f,
+    val albumWeight: Float = 0.06f,
+) {
+    init {
+        require(titleWeight >= 0f && artistWeight >= 0f && durationWeight >= 0f && albumWeight >= 0f)
+    }
+}
+
 data class TrackQuery(
     val title: String,
     val artist: String,
     val album: String? = null,
     val durationMs: Long? = null,
+    val releaseYear: Int? = null,
     val isrc: String? = null,
     val spotifyTrackId: String? = null,
+    val itunesTrackId: String? = null,
     val preferExplicit: Boolean? = null,
 )
 
@@ -35,9 +50,14 @@ data class TrackMatchResult(
 )
 
 /**
- * Unicode-aware deterministic metadata normalizer and candidate matcher that separates
- * verified recordings from alternate versions (remixes, covers, live recordings,
- * slowed/sped-up edits, karaoke/instrumental versions, clean/explicit/remastered variants).
+ * Precision Unicode-aware metadata normalizer & deterministic recording matcher.
+ *
+ * - Separates verified identifiers (ISRC, Spotify Track ID, Catalog ID) from fuzzy text scores.
+ * - Preserves Devanagari, Gurmukhi, Arabic/Urdu, Bengali, Latin diacritics, and CJK scripts
+ *   while folding accents/transliteration aliases ONLY during internal similarity scoring.
+ * - Rejects 30-second preview clips when matching full-length tracks.
+ * - Isolates remixes, live recordings, covers, karaoke/instrumentals, and sped-up/slowed edits
+ *   from original studio recordings unless explicitly requested.
  */
 object TrackMatcher {
 
@@ -49,7 +69,7 @@ object TrackMatcher {
         INSTRUMENTAL(Regex("\\b(instrumental|karaoke|backing track|minus one)\\b", RegexOption.IGNORE_CASE), "instrumental", true),
         TEMPO_MOD(Regex("\\b(sped up|slowed|reverb|nightcore|8d|bass boosted)\\b", RegexOption.IGNORE_CASE), "tempo_mod", true),
         REMASTERED(Regex("\\b(remaster(?:ed)?(?:\\s+\\d{4})?)\\b", RegexOption.IGNORE_CASE), "remastered", false),
-        RADIO_EDIT(Regex("\\b(radio edit|single version)\\b", RegexOption.IGNORE_CASE), "radio_edit", false),
+        RADIO_EDIT(Regex("\\b(radio edit|single version|album version)\\b", RegexOption.IGNORE_CASE), "radio_edit", false),
     }
 
     private val VIDEO_NOISE_REGEX = Regex(
@@ -60,15 +80,34 @@ object TrackMatcher {
     private val CLEAN_TAG_REGEX = Regex("\\b(clean|censored|edited)\\b", RegexOption.IGNORE_CASE)
     private val EXPLICIT_TAG_REGEX = Regex("\\b(explicit|uncensored)\\b", RegexOption.IGNORE_CASE)
     private val UNICODE_PUNCT_REGEX = Regex("[^\\p{L}\\p{N}\\s]")
+    private val DIACRITICS_REGEX = Regex("\\p{M}+")
     private val MULTI_SPACE_REGEX = Regex("\\s+")
+
+    // Common Latin alias / phonetic equivalence tokens for multi-script search
+    private val TRANSLITERATION_EQUIVALENTS = mapOf(
+        "तुम" to "tum", "ही" to "hi", "हो" to "ho",
+        "अरिजीत" to "arijit", "सिंह" to "singh",
+        "केसरिया" to "kesariya", "आशिकी" to "aashiqui",
+        "দিল" to "dil", "তুমি" to "tumi",
+    )
 
     data class NormalizedTitle(
         val core: String,
+        val foldedCore: String,
         val markers: Set<String>,
         val versionLabel: String,
         val isExplicitTagged: Boolean,
         val isCleanTagged: Boolean,
     )
+
+    fun foldForComparison(input: String): String {
+        val nfd = Normalizer.normalize(input, Normalizer.Form.NFD)
+        val noMarks = nfd.replace(DIACRITICS_REGEX, "")
+        val tokens = noMarks.lowercase().split(' ').map { token ->
+            TRANSLITERATION_EQUIVALENTS[token] ?: token
+        }
+        return tokens.joinToString(" ").replace(MULTI_SPACE_REGEX, " ").trim()
+    }
 
     fun normalizeTrackTitle(raw: String): NormalizedTitle {
         val normalizedRaw = raw.normalizeForSearch()
@@ -113,6 +152,7 @@ object TrackMatcher {
 
         return NormalizedTitle(
             core = core,
+            foldedCore = foldForComparison(core),
             markers = markers,
             versionLabel = versionLabel,
             isExplicitTagged = isExplicit,
@@ -128,34 +168,39 @@ object TrackMatcher {
             .replace("&", " and ")
             .split(Regex("(,|\\band\\b|\\bfeat\\.?\\b|\\bft\\.?\\b|\\bfeaturing\\b|\\bx\\b|/|;|•)"))
             .map { it.replace(UNICODE_PUNCT_REGEX, " ").replace(MULTI_SPACE_REGEX, " ").trim() }
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && it != "unknown artist" }
 
         return base.map { artist ->
             val variants = LinkedHashSet<String>()
             variants.add(artist)
+            val folded = foldForComparison(artist)
+            if (folded.isNotBlank()) variants.add(folded)
             val collapsedInitials = artist.replace(Regex("\\b([\\p{L}])\\s+([\\p{L}])\\b"), "$1$2")
             if (collapsedInitials != artist) variants.add(collapsedInitials)
-            val compact = artist.replace(" ", "")
-            if (compact.length >= 4 && artist.contains(' ')) variants.add(compact)
+            val compact = folded.replace(" ", "")
+            if (compact.length >= 4 && folded.contains(' ')) variants.add(compact)
             variants
         }
     }
 
-    fun evaluate(query: TrackQuery, candidate: RemoteTrack): TrackMatchResult {
+    fun evaluate(
+        query: TrackQuery,
+        candidate: RemoteTrack,
+        weights: TrackMatchWeights = TrackMatchWeights(),
+    ): TrackMatchResult {
         val reasons = mutableListOf<String>()
 
-        val querySpotifyId = query.spotifyTrackId?.trim()?.takeIf { it.isNotBlank() }
-        val candSpotifyId = candidate.spotifyTrackId?.trim()?.takeIf { it.isNotBlank() }
-        if (querySpotifyId != null && candSpotifyId != null && querySpotifyId == candSpotifyId) {
-            reasons += "Exact Spotify Track ID match ($querySpotifyId)"
-            val enriched = candidate.copy(
-                score = 1.0f,
-                matchConfidence = MatchConfidence.HIGH,
-                recordingVersion = candidate.recordingVersion ?: normalizeTrackTitle(candidate.title).versionLabel,
-            )
-            return TrackMatchResult(enriched, MatchConfidence.HIGH, 1.0f, reasons)
+        // Strict preview rejection: never treat a 30s catalog preview as a full recording match
+        if (candidate.isPreviewOnly ||
+            (query.durationMs != null && query.durationMs >= 60_000L &&
+                candidate.duration != null && candidate.duration in 15_000L..35_000L)
+        ) {
+            reasons += "Rejected 30s preview clip against full-length recording"
+            val rejected = candidate.copy(score = 0.0f, matchConfidence = MatchConfidence.REJECTED)
+            return TrackMatchResult(rejected, MatchConfidence.REJECTED, 0.0f, reasons)
         }
 
+        // 1. Authoritative Identifier Precedence: ISRC > Spotify ID > iTunes Track ID
         val queryIsrc = query.isrc?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
         val candIsrc = candidate.isrc?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
         if (queryIsrc != null && candIsrc != null) {
@@ -169,23 +214,85 @@ object TrackMatcher {
                 return TrackMatchResult(enriched, MatchConfidence.EXACT_ISRC, 1.0f, reasons)
             } else {
                 reasons += "ISRC mismatch ($candIsrc != $queryIsrc)"
-                val enriched = candidate.copy(score = 0.05f, matchConfidence = MatchConfidence.REJECTED)
-                return TrackMatchResult(enriched, MatchConfidence.REJECTED, 0.05f, reasons)
+                val rejected = candidate.copy(score = 0.05f, matchConfidence = MatchConfidence.REJECTED)
+                return TrackMatchResult(rejected, MatchConfidence.REJECTED, 0.05f, reasons)
             }
         }
 
+        val querySpotifyId = query.spotifyTrackId?.trim()?.takeIf { it.isNotBlank() }
+        val candSpotifyId = candidate.spotifyTrackId?.trim()?.takeIf { it.isNotBlank() }
+        if (querySpotifyId != null && candSpotifyId != null && querySpotifyId == candSpotifyId) {
+            reasons += "Exact Spotify Track ID ($querySpotifyId)"
+            val enriched = candidate.copy(
+                score = 1.0f,
+                matchConfidence = MatchConfidence.EXACT_ID,
+                recordingVersion = candidate.recordingVersion ?: normalizeTrackTitle(candidate.title).versionLabel,
+            )
+            return TrackMatchResult(enriched, MatchConfidence.EXACT_ID, 1.0f, reasons)
+        }
+
+        val queryItunesId = query.itunesTrackId?.trim()?.takeIf { it.isNotBlank() }
+        val candItunesId = candidate.itunesTrackId?.trim()?.takeIf { it.isNotBlank() }
+        if (queryItunesId != null && candItunesId != null && queryItunesId == candItunesId) {
+            reasons += "Exact iTunes Catalog ID ($queryItunesId)"
+            val enriched = candidate.copy(
+                score = 1.0f,
+                matchConfidence = MatchConfidence.EXACT_ID,
+                recordingVersion = candidate.recordingVersion ?: normalizeTrackTitle(candidate.title).versionLabel,
+            )
+            return TrackMatchResult(enriched, MatchConfidence.EXACT_ID, 1.0f, reasons)
+        }
+
+        // 2. Multi-signal normalized scoring with configurable weights
         val qTitle = normalizeTrackTitle(query.title)
         val cTitle = normalizeTrackTitle(candidate.title)
         val qArtists = normalizeArtistCredits(query.artist)
         val cArtists = normalizeArtistCredits(candidate.artist)
 
-        val titleSimilarity = tokenJaccard(qTitle.core, cTitle.core)
-        val artistSimilarity = artistOverlap(qArtists, cArtists)
+        val titleSimilarity = maxOf(
+            tokenJaccard(qTitle.core, cTitle.core),
+            tokenJaccard(qTitle.foldedCore, cTitle.foldedCore),
+        )
+        val artistSimilarity = if (qArtists.isEmpty()) 0.85f else artistOverlap(qArtists, cArtists)
 
-        var score = (titleSimilarity * 0.55f) + (artistSimilarity * 0.35f)
-        reasons += "Title overlap=${"%.2f".format(titleSimilarity)}, artist overlap=${"%.2f".format(artistSimilarity)}"
+        var activeWeightSum = weights.titleWeight + weights.artistWeight
+        var weightedScore = (titleSimilarity * weights.titleWeight) + (artistSimilarity * weights.artistWeight)
+        reasons += "Title=${"%.2f".format(titleSimilarity)}, Artist=${"%.2f".format(artistSimilarity)}"
 
-        // Alternate version protection: reject mismatches on remix/live/cover/karaoke/sped-up
+        // Duration scoring & mismatch guard
+        var largeDurationMismatch = false
+        if (query.durationMs != null && candidate.duration != null && query.durationMs > 0 && candidate.duration > 0) {
+            activeWeightSum += weights.durationWeight
+            val deltaMs = abs(query.durationMs - candidate.duration)
+            when {
+                deltaMs <= 3_000L -> {
+                    weightedScore += weights.durationWeight
+                    reasons += "Duration Δ=${deltaMs}ms"
+                }
+                deltaMs <= 10_000L -> {
+                    weightedScore += weights.durationWeight * 0.5f
+                }
+                deltaMs > 15_000L -> {
+                    largeDurationMismatch = true
+                    reasons += "Duration mismatch Δ=${deltaMs / 1000}s"
+                }
+            }
+        }
+
+        // Album scoring
+        if (!query.album.isNullOrBlank() && !candidate.album.isNullOrBlank()) {
+            activeWeightSum += weights.albumWeight
+            val albumSim = tokenJaccard(
+                foldForComparison(query.album.normalizeForSearch().replace(UNICODE_PUNCT_REGEX, " ").replace(MULTI_SPACE_REGEX, " ")),
+                foldForComparison(candidate.album.normalizeForSearch().replace(UNICODE_PUNCT_REGEX, " ").replace(MULTI_SPACE_REGEX, " ")),
+            )
+            weightedScore += weights.albumWeight * albumSim
+            if (albumSim >= 0.7f) reasons += "Album match"
+        }
+
+        var normalizedScore = if (activeWeightSum > 0f) weightedScore / activeWeightSum else 0f
+
+        // 3. Version & edition isolation
         val unexpectedMarkers = cTitle.markers - qTitle.markers
         val missingMarkers = qTitle.markers - cTitle.markers
         val hardUnexpected = unexpectedMarkers.filter { lbl ->
@@ -200,19 +307,18 @@ object TrackMatcher {
         val hardVersionMismatch = hardUnexpected.isNotEmpty() || hardMissing.isNotEmpty()
 
         if (hardUnexpected.isNotEmpty()) {
-            score -= 0.45f
-            reasons += "Unexpected version markers: ${hardUnexpected.joinToString()}"
+            normalizedScore -= 0.45f
+            reasons += "Unexpected version: ${hardUnexpected.joinToString()}"
         }
         if (hardMissing.isNotEmpty()) {
-            score -= 0.35f
-            reasons += "Missing expected version markers: ${hardMissing.joinToString()}"
+            normalizedScore -= 0.35f
+            reasons += "Missing version tag: ${hardMissing.joinToString()}"
         }
         if (softMismatch) {
-            score -= 0.08f
-            reasons += "Variant edition difference (remaster/radio edit)"
+            normalizedScore -= 0.08f
+            reasons += "Variant edition (remaster/radio edit)"
         }
 
-        // Clean vs explicit differentiation
         val explicitMismatch = when {
             query.preferExplicit == true && !candidate.explicit && cTitle.isCleanTagged -> true
             query.preferExplicit == false && (candidate.explicit || cTitle.isExplicitTagged) -> true
@@ -221,43 +327,14 @@ object TrackMatcher {
             else -> false
         }
         if (explicitMismatch) {
-            score -= 0.15f
+            normalizedScore -= 0.15f
             reasons += "Explicit/Clean mismatch"
         }
-
-        // Duration check (within 3s bonus, >15s penalty)
-        var largeDurationMismatch = false
-        if (query.durationMs != null && candidate.duration != null && query.durationMs > 0 && candidate.duration > 0) {
-            val deltaMs = abs(query.durationMs - candidate.duration)
-            when {
-                deltaMs <= 3_000L -> {
-                    score += 0.10f
-                    reasons += "Duration delta ${deltaMs}ms (close)"
-                }
-                deltaMs <= 10_000L -> {
-                    score += 0.03f
-                }
-                deltaMs > 15_000L -> {
-                    score -= 0.25f
-                    largeDurationMismatch = true
-                    reasons += "Duration delta ${deltaMs}ms (mismatch)"
-                }
-            }
+        if (largeDurationMismatch) {
+            normalizedScore -= 0.25f
         }
 
-        // Album confirmation bonus
-        if (!query.album.isNullOrBlank() && !candidate.album.isNullOrBlank()) {
-            val albumSim = tokenJaccard(
-                query.album.normalizeForSearch().replace(UNICODE_PUNCT_REGEX, " ").replace(MULTI_SPACE_REGEX, " ").trim(),
-                candidate.album.normalizeForSearch().replace(UNICODE_PUNCT_REGEX, " ").replace(MULTI_SPACE_REGEX, " ").trim(),
-            )
-            if (albumSim >= 0.7f) {
-                score += 0.05f
-                reasons += "Album match"
-            }
-        }
-
-        val clamped = score.coerceIn(0f, 1f)
+        val clamped = normalizedScore.coerceIn(0f, 1f)
         val confidence = when {
             titleSimilarity < 0.35f || (artistSimilarity == 0f && qArtists.isNotEmpty()) -> MatchConfidence.REJECTED
             hardVersionMismatch && clamped < 0.7f -> MatchConfidence.REJECTED
@@ -280,15 +357,16 @@ object TrackMatcher {
         query: TrackQuery,
         candidates: List<RemoteTrack>,
         includeUncertain: Boolean = true,
+        weights: TrackMatchWeights = TrackMatchWeights(),
     ): List<TrackMatchResult> {
         return candidates
-            .map { evaluate(query, it) }
+            .map { evaluate(query, it, weights) }
             .filter { result ->
                 result.confidence != MatchConfidence.REJECTED &&
                     (includeUncertain || (result.confidence != MatchConfidence.CANDIDATE_UNCERTAIN && result.confidence != MatchConfidence.LOW))
             }
             .sortedWith(
-                compareByDescending<TrackMatchResult> { it.confidence == MatchConfidence.EXACT_ISRC }
+                compareByDescending<TrackMatchResult> { it.confidence == MatchConfidence.EXACT_ISRC || it.confidence == MatchConfidence.EXACT_ID }
                     .thenByDescending { it.confidence == MatchConfidence.HIGH }
                     .thenByDescending { it.score }
                     .thenByDescending { it.candidate.canDownload }

@@ -18,26 +18,22 @@ data class ProviderStatusEntry(
 )
 
 /**
- * Central registry managing provider registration, configurable priority ordering,
- * preferred-provider selection (with SpotiDown prioritized as the preferred candidate),
+ * Central registry managing permitted audio sources, configurable priority ordering,
  * manual enable/disable flags, capability routing, and transient health/rate-limit state.
  */
 class ProviderRegistry(
     providers: List<MusicProvider>,
     initialPriorityOrder: List<ProviderType> = DEFAULT_PRIORITY_ORDER,
     disabledProviders: Set<ProviderType> = emptySet(),
-    initialPreferredProvider: ProviderType = ProviderType.SPOTIDOWN,
+    initialPreferredProvider: ProviderType = ProviderType.FSX_PRECISION,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     companion object {
         val DEFAULT_PRIORITY_ORDER = listOf(
-            ProviderType.SPOTIDOWN,
-            ProviderType.SPOTIFY,
             ProviderType.ARCHIVE_ORG,
             ProviderType.JAMENDO,
-            ProviderType.ITUNES,
             ProviderType.DIRECT_URL,
-            ProviderType.SOUNDCLOUD,
+            ProviderType.SPOTIFY,
             ProviderType.LOCAL,
         )
         private const val FAILURE_COOLDOWN_MS = 60_000L
@@ -66,8 +62,10 @@ class ProviderRegistry(
     @Synchronized
     fun setPreferredProvider(type: ProviderType) {
         preferredProvider = type
-        val rest = priorityOrder.filterNot { it == type }
-        priorityOrder = listOf(type) + rest
+        if (type != ProviderType.FSX_PRECISION) {
+            val rest = priorityOrder.filterNot { it == type }
+            priorityOrder = listOf(type) + rest
+        }
     }
 
     @Synchronized
@@ -98,7 +96,6 @@ class ProviderRegistry(
         val cooldownMs = when {
             errorCode == ErrorCode.RATE_LIMITED && retryAfterSeconds != null -> retryAfterSeconds * 1_000L
             errorCode == ErrorCode.RATE_LIMITED -> 30_000L
-            errorCode == ErrorCode.CHALLENGE_REQUIRED -> 0L // Keep diagnostic state immediate without masking
             previous.consecutiveFailures + 1 >= MAX_CONSECUTIVE_FAILURES -> FAILURE_COOLDOWN_MS
             else -> 0L
         }
@@ -145,7 +142,8 @@ class ProviderRegistry(
 
     suspend fun resolveSearchProviders(filter: List<ProviderType> = emptyList()): List<MusicProvider> {
         return orderedProviders().filter { provider ->
-            (filter.isEmpty() || provider.providerType in filter) &&
+            provider.providerType != ProviderType.ITUNES_CATALOG &&
+                (filter.isEmpty() || provider.providerType in filter) &&
                 provider.supportsSearch &&
                 getAvailability(provider.providerType).isUsable
         }
@@ -153,7 +151,8 @@ class ProviderRegistry(
 
     suspend fun resolveDownloadProviders(filter: List<ProviderType> = emptyList()): List<MusicProvider> {
         return orderedProviders().filter { provider ->
-            (filter.isEmpty() || provider.providerType in filter) &&
+            provider.providerType != ProviderType.ITUNES_CATALOG &&
+                (filter.isEmpty() || provider.providerType in filter) &&
                 provider.supportsDownload &&
                 getAvailability(provider.providerType).isUsable
         }
@@ -169,37 +168,30 @@ class ProviderRegistry(
             }
     }
 
-    suspend fun resolveEnrichmentProviders(): List<AudioSourceProvider> {
-        return orderedProviders()
-            .filterIsInstance<AudioSourceProvider>()
-            .filter { provider ->
-                provider.capabilities.supports(ProviderCapability.METADATA_ENRICHMENT) &&
-                    getAvailability(provider.providerType).isUsable
-            }
-    }
-
     suspend fun statusSnapshot(): List<ProviderStatusEntry> {
         val preferred = getPreferredProvider()
-        return orderedProviders().mapIndexed { index, provider ->
-            val caps = if (provider is AudioSourceProvider) {
-                provider.capabilities.capabilities
-            } else {
-                buildSet {
-                    if (provider.supportsSearch) add(ProviderCapability.SEARCH_TRACKS)
-                    if (provider.supportsStream) add(ProviderCapability.STREAM)
-                    if (provider.supportsDownload) add(ProviderCapability.DOWNLOAD)
+        return orderedProviders()
+            .filter { it.providerType != ProviderType.ITUNES_CATALOG }
+            .mapIndexed { index, provider ->
+                val caps = if (provider is AudioSourceProvider) {
+                    provider.capabilities.capabilities
+                } else {
+                    buildSet {
+                        if (provider.supportsSearch) add(ProviderCapability.SEARCH_TRACKS)
+                        if (provider.supportsStream) add(ProviderCapability.STREAM)
+                        if (provider.supportsDownload) add(ProviderCapability.DOWNLOAD)
+                    }
                 }
+                ProviderStatusEntry(
+                    providerType = provider.providerType,
+                    displayName = provider.displayName,
+                    priority = index,
+                    enabled = isProviderEnabled(provider.providerType),
+                    availability = getAvailability(provider.providerType),
+                    health = getHealth(provider.providerType),
+                    capabilities = caps,
+                    isPreferred = provider.providerType == preferred,
+                )
             }
-            ProviderStatusEntry(
-                providerType = provider.providerType,
-                displayName = provider.displayName,
-                priority = index,
-                enabled = isProviderEnabled(provider.providerType),
-                availability = getAvailability(provider.providerType),
-                health = getHealth(provider.providerType),
-                capabilities = caps,
-                isPreferred = provider.providerType == preferred,
-            )
-        }
     }
 }

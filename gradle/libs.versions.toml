@@ -33,6 +33,7 @@ turbine           = "1.2.0"
 truth             = "1.4.4"
 leakcanary        = "2.14"
 accompanist       = "0.36.0"
+jump3r            = "1.0.5"
 
 [libraries]
 kotlin-stdlib                   = { module = "org.jetbrains.kotlin:kotlin-stdlib",                         version.ref = "kotlin"          }
@@ -97,6 +98,7 @@ turbine                         = { module = "app.cash.turbine:turbine",        
 truth                           = { module = "com.google.truth:truth",                                       version.ref = "truth"           }
 leakcanary                      = { module = "com.squareup.leakcanary:leakcanary-android",                  version.ref = "leakcanary"      }
 accompanist-permissions         = { module = "com.google.accompanist:accompanist-permissions",              version.ref = "accompanist"     }
+jump3r                          = { module = "de.sciss:jump3r",                                               version.ref = "jump3r"          }
 
 [bundles]
 compose = [

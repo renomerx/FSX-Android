@@ -73,6 +73,7 @@ data class ProviderHealth(
  */
 sealed interface ExternalTrackIdentifier {
     data class SpotifyTrack(val trackId: String, val rawUrl: String) : ExternalTrackIdentifier
+    data class SpotifyShortLink(val rawUrl: String) : ExternalTrackIdentifier
     data class SpotifyAlbum(val albumId: String, val rawUrl: String) : ExternalTrackIdentifier
     data class SpotifyPlaylist(val playlistId: String, val rawUrl: String) : ExternalTrackIdentifier
     data class Isrc(val code: String) : ExternalTrackIdentifier
@@ -103,13 +104,65 @@ interface AudioSourceProvider : MusicProvider {
 }
 
 /**
- * Parses Spotify links and URIs (including share-sheet snippets), ISRC strings,
- * and direct HTTPS audio URLs without making network requests.
+ * Internal catalog metadata service (such as iTunes Search + MusicBrainz WS/2).
+ * Catalog sources provide canonical track metadata and artwork ONLY — they never
+ * act as downloadable audio providers and never expose 30s previews as downloads.
+ */
+data class CatalogEnrichmentHit(
+    val mbid: String,
+    val isrc: String?,
+    val releaseDate: String?,
+    val albumTitle: String?,
+)
+
+interface CatalogMetadataSource {
+    val sourceName: String
+    suspend fun searchCatalog(query: String, limit: Int = 15): FsxResult<List<RemoteTrack>>
+    suspend fun lookupById(catalogTrackId: String): FsxResult<RemoteTrack>
+    suspend fun lookupIsrcMetadata(title: String, artist: String): CatalogEnrichmentHit? = null
+}
+
+/**
+ * Isolated internal contract for optional permitted extraction runtimes (e.g. yt-dlp
+ * compatibility evaluation). Default Android builds bind [NoBundledExtractionRuntime]
+ * so zero heavyweight Python runtimes or non-permitted client spoofing are shipped.
+ */
+sealed interface ExtractionCapabilityStatus {
+    data class Available(val engineName: String, val version: String) : ExtractionCapabilityStatus
+    data class Unavailable(
+        val componentName: String,
+        val reason: String,
+        val details: String,
+    ) : ExtractionCapabilityStatus
+}
+
+interface PermittedExtractionAdapter {
+    fun capabilityStatus(): ExtractionCapabilityStatus
+    suspend fun resolvePermittedTrack(canonical: CanonicalRecording): FsxResult<List<RemoteTrack>>
+}
+
+object NoBundledExtractionRuntime : PermittedExtractionAdapter {
+    override fun capabilityStatus(): ExtractionCapabilityStatus = ExtractionCapabilityStatus.Unavailable(
+        componentName = "Optional Extraction Runtime (yt-dlp)",
+        reason = "Not bundled in base Android APK",
+        details = "Embedding Python/yt-dlp across 4 Android ABIs adds ~70-130 MB native runtime overhead and is omitted; FSX uses native Internet Archive, Direct HTTPS Audio, and SAF Local Imports cleanly.",
+    )
+
+    override suspend fun resolvePermittedTrack(canonical: CanonicalRecording): FsxResult<List<RemoteTrack>> =
+        FsxResult.Error(
+            message = "Optional extraction runtime is not installed.",
+            code = ErrorCode.PROVIDER_UNAVAILABLE,
+        )
+}
+
+/**
+ * Parses Spotify links and URIs (including share-sheet snippets & spotify.link shorteners),
+ * ISRC strings, and direct HTTPS audio URLs without making network requests.
  */
 object SpotifyLinkParser {
     private val SPOTIFY_ID_REGEX = Regex("^[A-Za-z0-9]{22}$")
     private val SPOTIFY_URI_REGEX = Regex("^spotify:(track|album|playlist):([A-Za-z0-9]{22})(?:\\?.*)?$", RegexOption.IGNORE_CASE)
-    private val EMBEDDED_SPOTIFY_URL_REGEX = Regex("https?://(?:open|play)\\.spotify\\.com/[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
+    private val EMBEDDED_SPOTIFY_URL_REGEX = Regex("https?://(?:open|play|spotify\\.link|spoti\\.fi)(?:\\.spotify\\.com)?/[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
     private val EMBEDDED_SPOTIFY_URI_REGEX = Regex("spotify:(?:track|album|playlist):[A-Za-z0-9]{22}", RegexOption.IGNORE_CASE)
     private val ISRC_REGEX = Regex("^(?:isrc:)?([A-Z]{2}[A-Z0-9]{3}\\d{7})$", RegexOption.IGNORE_CASE)
     private val DIRECT_AUDIO_EXT_REGEX = Regex("\\.(mp3|flac|m4a|ogg|opus|wav|aac)(?:\\?.*|#.*)?$", RegexOption.IGNORE_CASE)
@@ -140,7 +193,8 @@ object SpotifyLinkParser {
 
         val looksLikeSpotify = trimmed.contains("spotify.com", ignoreCase = true) ||
             trimmed.startsWith("spotify:", ignoreCase = true) ||
-            trimmed.contains("spotify.link", ignoreCase = true)
+            trimmed.contains("spotify.link", ignoreCase = true) ||
+            trimmed.contains("spoti.fi", ignoreCase = true)
         if (looksLikeSpotify) {
             return FsxResult.Error(
                 message = "Invalid or unsupported Spotify link. Paste a valid Spotify track URL (open.spotify.com/track/...) or spotify:track: URI.",
@@ -189,6 +243,13 @@ object SpotifyLinkParser {
         if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
             val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
             val host = uri.host?.lowercase() ?: return null
+            if (host == "spotify.link" || host == "spoti.fi") {
+                val path = (uri.path ?: "").trim('/')
+                if (path.isNotBlank()) {
+                    return ExternalTrackIdentifier.SpotifyShortLink(trimmed)
+                }
+                return null
+            }
             if (host == "open.spotify.com" || host == "play.spotify.com") {
                 val segments = (uri.path ?: "")
                     .split('/')

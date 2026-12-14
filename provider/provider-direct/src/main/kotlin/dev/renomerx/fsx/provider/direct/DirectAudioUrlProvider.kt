@@ -9,7 +9,7 @@
  * inspects response headers (Content-Type, Content-Length, filename), and feeds
  * the verified RemoteTrack into the full DownloadManager pipeline.
  */
-package dev.renomerx.fsx.provider.spotidown
+package dev.renomerx.fsx.provider.direct
 
 import dev.renomerx.fsx.core.common.result.ErrorCode
 import dev.renomerx.fsx.core.common.result.FsxResult
@@ -135,7 +135,6 @@ class DirectAudioUrlProvider internal constructor(
             val (artist, title) = parseTitleArtistFromFilename(rawStem)
             val quality = when (format) {
                 "flac", "wav" -> AudioQuality.LOSSLESS
-                "m4a", "opus" -> AudioQuality.HIGH
                 else -> AudioQuality.HIGH
             }
 

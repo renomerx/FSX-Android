@@ -38,8 +38,10 @@ import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
+import java.net.URI
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -181,10 +183,52 @@ class SpotifyMetadataProvider internal constructor(
     override suspend fun resolveIdentifier(identifier: ExternalTrackIdentifier): FsxResult<RemoteTrack> {
         return when (identifier) {
             is ExternalTrackIdentifier.SpotifyTrack -> resolveTrack(identifier.trackId)
+            is ExternalTrackIdentifier.SpotifyShortLink -> resolveShortLink(identifier.rawUrl)
             else -> FsxResult.Error(
                 message = "Spotify metadata provider supports Spotify track URLs/IDs.",
                 code = ErrorCode.UNSUPPORTED_TRACK,
             )
+        }
+    }
+
+    private suspend fun resolveShortLink(shortUrl: String): FsxResult<RemoteTrack> {
+        return safeCall {
+            var current = shortUrl.trim()
+            if (!current.startsWith("https://", ignoreCase = true)) {
+                throw SpotifyApiException("Only HTTPS Spotify share links are permitted.", ErrorCode.INVALID_LINK)
+            }
+            var hops = 0
+            val noRedirectClient = client.config { followRedirects = false }
+            try {
+                while (hops < 4) {
+                    val resp = noRedirectClient.get(current)
+                    val parsed = SpotifyLinkParser.parse(current)
+                    if (parsed is ExternalTrackIdentifier.SpotifyTrack) {
+                        val inner = resolveTrack(parsed.trackId)
+                        return@safeCall when (inner) {
+                            is FsxResult.Success -> inner.data
+                            is FsxResult.Error -> throw SpotifyApiException(inner.message, inner.code)
+                            is FsxResult.Loading -> throw SpotifyApiException("Resolution pending", ErrorCode.UNKNOWN)
+                        }
+                    }
+                    if (resp.status.value in 300..399) {
+                        val loc = resp.headers[HttpHeaders.Location]?.trim()
+                            ?: throw SpotifyApiException("Broken Spotify short link redirect.", ErrorCode.INVALID_LINK)
+                        val resolved = runCatching { URI(current).resolve(loc).toString() }.getOrNull()
+                            ?: throw SpotifyApiException("Malformed redirect URL.", ErrorCode.INVALID_LINK)
+                        if (!resolved.startsWith("https://", ignoreCase = true)) {
+                            throw SpotifyApiException("Blocked unsafe non-HTTPS redirect.", ErrorCode.INVALID_URL)
+                        }
+                        current = resolved
+                        hops++
+                    } else {
+                        break
+                    }
+                }
+            } finally {
+                noRedirectClient.close()
+            }
+            throw SpotifyApiException("Could not resolve Spotify short link to a track.", ErrorCode.INVALID_LINK)
         }
     }
 
@@ -382,9 +426,9 @@ class SpotifyMetadataProvider internal constructor(
         }
         return if (sep != null) {
             val parts = clean.split(sep, limit = 2)
-            parts[0].trim() to parts.getOrNull(1)?.trim().orEmpty().ifBlank { "Unknown Artist" }
+            parts[0].trim() to parts.getOrNull(1)?.trim().orEmpty()
         } else {
-            clean to "Unknown Artist"
+            clean to ""
         }
     }
 

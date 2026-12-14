@@ -40,6 +40,7 @@ data class RemoteTrack(
     val releaseDate : String? = null,
     val recordingVersion: String? = null,
     val spotifyTrackId: String? = null,
+    val itunesTrackId: String? = null,
     val musicBrainzId: String? = null,
     val previewUrl  : String? = null,
     val isPreviewOnly: Boolean = false,
@@ -49,16 +50,56 @@ data class RemoteTrack(
     val contributingArtists: List<String> = emptyList(),
 )
 
+/**
+ * Canonical recording identity synthesized by the FSX Precision Music Engine across
+ * link identification, catalog metadata, and verified permitted audio candidates.
+ */
+data class CanonicalRecording(
+    val canonicalId: String,
+    val title: String,
+    val artist: String,
+    val contributingArtists: List<String> = emptyList(),
+    val album: String? = null,
+    val albumArtist: String? = null,
+    val durationMs: Long? = null,
+    val trackNumber: Int? = null,
+    val discNumber: Int? = null,
+    val releaseYear: Int? = null,
+    val releaseDate: String? = null,
+    val genre: String? = null,
+    val isrc: String? = null,
+    val spotifyTrackId: String? = null,
+    val itunesTrackId: String? = null,
+    val musicBrainzId: String? = null,
+    val artworkUrl: String? = null,
+    val explicit: Boolean? = null,
+    val recordingVersion: String = "Original",
+    val metadataSources: List<String> = emptyList(),
+    val matchConfidence: MatchConfidence = MatchConfidence.UNVERIFIED,
+)
+
 enum class ProviderType {
-    SPOTIDOWN,
+    FSX_PRECISION,
     SPOTIFY,
-    ITUNES,
+    ITUNES_CATALOG,
     ARCHIVE_ORG,
     JAMENDO,
     DIRECT_URL,
-    SOUNDCLOUD,
     LOCAL,
-    UNKNOWN,
+    UNKNOWN;
+
+    companion object {
+        fun fromStoredName(raw: String?): ProviderType = when (raw?.trim()?.uppercase()) {
+            "SPOTIDOWN", "FSX_PRECISION", "FSX_SMART", "FSX_SMART_DOWNLOAD" -> FSX_PRECISION
+            "ITUNES", "ITUNES_CATALOG" -> ITUNES_CATALOG
+            "SPOTIFY" -> SPOTIFY
+            "ARCHIVE_ORG" -> ARCHIVE_ORG
+            "JAMENDO" -> JAMENDO
+            "DIRECT_URL" -> DIRECT_URL
+            "LOCAL", "LOCAL_IMPORT" -> LOCAL
+            else -> UNKNOWN
+        }
+    }
 }
 
 enum class AudioQuality {

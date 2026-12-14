@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import dev.renomerx.fsx.core.model.FsxThemeMode
@@ -55,18 +56,30 @@ class FsxPreferencesImpl @Inject constructor(
         val LOW_POWER    = booleanPreferencesKey("low_power_rendering")
         val REDUCED_MOT  = booleanPreferencesKey("reduced_motion")
         val MAX_DL_MB        = intPreferencesKey("max_download_size_mb")
-        val SPOTIDOWN_ON     = booleanPreferencesKey("spotidown_candidate_enabled")
-        val SPOTIDOWN_URL    = stringPreferencesKey("spotidown_gateway_url")
-        val SPOTIDOWN_PROBE  = booleanPreferencesKey("spotidown_probe_public_site")
+        val LEGACY_SD_ON     = booleanPreferencesKey("spotidown_candidate_enabled")
+        val LEGACY_SD_URL    = stringPreferencesKey("spotidown_gateway_url")
+        val LEGACY_SD_PROBE  = booleanPreferencesKey("spotidown_probe_public_site")
+        val ACQUISITION_MODE = stringPreferencesKey("acquisition_mode")
         val PREF_PROVIDER    = stringPreferencesKey("preferred_provider")
         val DISABLED_PROV    = stringSetPreferencesKey("disabled_providers")
         val JAMENDO_ID       = stringPreferencesKey("jamendo_client_id")
         val MAX_CONCURRENT   = intPreferencesKey("max_concurrent_downloads")
         val WIFI_ONLY        = booleanPreferencesKey("wifi_only_downloads")
+        val AUTO_RETRY       = booleanPreferencesKey("auto_retry_failed_downloads")
+        val RANGE_RESUME     = booleanPreferencesKey("enable_http_range_resume")
         val STORAGE_ORG      = stringPreferencesKey("storage_organization_mode")
+        val DUP_POLICY       = stringPreferencesKey("duplicate_policy")
         val DL_QUALITY       = stringPreferencesKey("preferred_download_quality")
+        val PRESERVE_ORIG    = booleanPreferencesKey("preserve_original_audio_format")
+        val CONVERT_MP3      = booleanPreferencesKey("convert_to_mp3_enabled")
+        val MP3_BITRATE      = intPreferencesKey("mp3_bitrate_kbps")
+        val AUTO_META_ENRICH = booleanPreferencesKey("auto_metadata_enrichment")
         val EMBED_TAGS       = booleanPreferencesKey("embed_artwork_and_tags")
+        val ART_QUALITY      = stringPreferencesKey("artwork_quality_preference")
+        val AUTO_LIB_SYNC    = booleanPreferencesKey("auto_library_sync")
+        val DL_NOTIFS        = booleanPreferencesKey("download_notifications_enabled")
         val FALLBACK_ENABLED = booleanPreferencesKey("provider_fallback_enabled")
+        val SEARCH_DEBOUNCE  = longPreferencesKey("search_debounce_ms")
     }
 
     private inline fun <reified T : Enum<T>> Flow<Preferences>.enumPref(
@@ -202,30 +215,28 @@ class FsxPreferencesImpl @Inject constructor(
         ds.edit { it[K.MAX_DL_MB] = limitMb.coerceIn(10, 2048) }
     }
 
-    override val spotidownCandidateEnabled = ds.data.map { it[K.SPOTIDOWN_ON] ?: false }
-    override suspend fun setSpotidownCandidateEnabled(enabled: Boolean) {
-        ds.edit { it[K.SPOTIDOWN_ON] = enabled }
+    override val acquisitionMode = ds.data.enumPref(K.ACQUISITION_MODE, AcquisitionMode.FSX_SMART_DOWNLOAD)
+    override suspend fun setAcquisitionMode(mode: AcquisitionMode) {
+        ds.edit { it[K.ACQUISITION_MODE] = mode.name }
     }
 
-    override val spotidownGatewayUrl = ds.data.map { it[K.SPOTIDOWN_URL] ?: "" }
-    override suspend fun setSpotidownGatewayUrl(url: String) {
-        ds.edit { it[K.SPOTIDOWN_URL] = url.trim() }
+    override val preferredProvider = ds.data.map { prefs ->
+        when (val stored = prefs[K.PREF_PROVIDER]) {
+            null, "SPOTIDOWN", "ITUNES", "FSX_SMART" -> "FSX_PRECISION"
+            else -> stored
+        }
     }
-
-    override val spotidownProbePublicSite = ds.data.map { it[K.SPOTIDOWN_PROBE] ?: false }
-    override suspend fun setSpotidownProbePublicSite(enabled: Boolean) {
-        ds.edit { it[K.SPOTIDOWN_PROBE] = enabled }
-    }
-
-    override val preferredProvider = ds.data.map { it[K.PREF_PROVIDER] ?: "SPOTIDOWN" }
     override suspend fun setPreferredProvider(providerName: String) {
-        ds.edit { it[K.PREF_PROVIDER] = providerName }
+        val clean = if (providerName == "SPOTIDOWN" || providerName == "ITUNES") "FSX_PRECISION" else providerName
+        ds.edit { it[K.PREF_PROVIDER] = clean }
     }
 
-    override val disabledProviders = ds.data.map { it[K.DISABLED_PROV] ?: emptySet() }
+    override val disabledProviders = ds.data.map { prefs ->
+        (prefs[K.DISABLED_PROV] ?: emptySet()) - setOf("SPOTIDOWN", "ITUNES")
+    }
     override suspend fun setProviderEnabled(providerName: String, enabled: Boolean) {
         ds.edit { prefs ->
-            val current = prefs[K.DISABLED_PROV] ?: emptySet()
+            val current = (prefs[K.DISABLED_PROV] ?: emptySet()) - setOf("SPOTIDOWN", "ITUNES")
             prefs[K.DISABLED_PROV] = if (enabled) current - providerName else current + providerName
         }
     }
@@ -245,9 +256,24 @@ class FsxPreferencesImpl @Inject constructor(
         ds.edit { it[K.WIFI_ONLY] = wifiOnly }
     }
 
+    override val autoRetryFailedDownloads = ds.data.map { it[K.AUTO_RETRY] ?: true }
+    override suspend fun setAutoRetryFailedDownloads(enabled: Boolean) {
+        ds.edit { it[K.AUTO_RETRY] = enabled }
+    }
+
+    override val enableHttpRangeResume = ds.data.map { it[K.RANGE_RESUME] ?: true }
+    override suspend fun setEnableHttpRangeResume(enabled: Boolean) {
+        ds.edit { it[K.RANGE_RESUME] = enabled }
+    }
+
     override val storageOrganizationMode = ds.data.enumPref(K.STORAGE_ORG, StorageOrganizationMode.ARTIST_ALBUM)
     override suspend fun setStorageOrganizationMode(mode: StorageOrganizationMode) {
         ds.edit { it[K.STORAGE_ORG] = mode.name }
+    }
+
+    override val duplicatePolicy = ds.data.enumPref(K.DUP_POLICY, DuplicatePolicy.SKIP_EXISTING)
+    override suspend fun setDuplicatePolicy(policy: DuplicatePolicy) {
+        ds.edit { it[K.DUP_POLICY] = policy.name }
     }
 
     override val preferredDownloadQuality = ds.data.map { it[K.DL_QUALITY] ?: "BEST_AVAILABLE" }
@@ -255,13 +281,80 @@ class FsxPreferencesImpl @Inject constructor(
         ds.edit { it[K.DL_QUALITY] = quality }
     }
 
+    override val preserveOriginalAudioFormat = ds.data.map { it[K.PRESERVE_ORIG] ?: true }
+    override suspend fun setPreserveOriginalAudioFormat(preserve: Boolean) {
+        ds.edit {
+            it[K.PRESERVE_ORIG] = preserve
+            if (preserve) it[K.CONVERT_MP3] = false
+        }
+    }
+
+    override val convertToMp3Enabled = ds.data.map { it[K.CONVERT_MP3] ?: false }
+    override suspend fun setConvertToMp3Enabled(enabled: Boolean) {
+        ds.edit {
+            it[K.CONVERT_MP3] = enabled
+            if (enabled) it[K.PRESERVE_ORIG] = false
+        }
+    }
+
+    override val mp3BitrateKbps = ds.data.map { it[K.MP3_BITRATE] ?: 192 }
+    override suspend fun setMp3BitrateKbps(bitrateKbps: Int) {
+        val valid = when (bitrateKbps) {
+            128, 192, 256, 320 -> bitrateKbps
+            else -> 192
+        }
+        ds.edit { it[K.MP3_BITRATE] = valid }
+    }
+
+    override val autoMetadataEnrichment = ds.data.map { it[K.AUTO_META_ENRICH] ?: true }
+    override suspend fun setAutoMetadataEnrichment(enabled: Boolean) {
+        ds.edit { it[K.AUTO_META_ENRICH] = enabled }
+    }
+
     override val embedArtworkAndTags = ds.data.map { it[K.EMBED_TAGS] ?: true }
     override suspend fun setEmbedArtworkAndTags(enabled: Boolean) {
         ds.edit { it[K.EMBED_TAGS] = enabled }
     }
 
+    override val artworkQualityPreference = ds.data.enumPref(K.ART_QUALITY, ArtworkQualityPreference.HIGH_RES_600)
+    override suspend fun setArtworkQualityPreference(quality: ArtworkQualityPreference) {
+        ds.edit { it[K.ART_QUALITY] = quality.name }
+    }
+
+    override val autoLibrarySync = ds.data.map { it[K.AUTO_LIB_SYNC] ?: true }
+    override suspend fun setAutoLibrarySync(enabled: Boolean) {
+        ds.edit { it[K.AUTO_LIB_SYNC] = enabled }
+    }
+
+    override val downloadNotificationsEnabled = ds.data.map { it[K.DL_NOTIFS] ?: true }
+    override suspend fun setDownloadNotificationsEnabled(enabled: Boolean) {
+        ds.edit { it[K.DL_NOTIFS] = enabled }
+    }
+
     override val providerFallbackEnabled = ds.data.map { it[K.FALLBACK_ENABLED] ?: true }
     override suspend fun setProviderFallbackEnabled(enabled: Boolean) {
         ds.edit { it[K.FALLBACK_ENABLED] = enabled }
+    }
+
+    override val searchDebounceMs = ds.data.map { (it[K.SEARCH_DEBOUNCE] ?: 600L).coerceIn(300L, 1200L) }
+    override suspend fun setSearchDebounceMs(ms: Long) {
+        ds.edit { it[K.SEARCH_DEBOUNCE] = ms.coerceIn(300L, 1200L) }
+    }
+
+    override suspend fun migrateLegacyAcquisitionPreferences() {
+        ds.edit { prefs ->
+            prefs.remove(K.LEGACY_SD_ON)
+            prefs.remove(K.LEGACY_SD_URL)
+            prefs.remove(K.LEGACY_SD_PROBE)
+            val pref = prefs[K.PREF_PROVIDER]
+            if (pref == "SPOTIDOWN" || pref == "ITUNES" || pref == "FSX_SMART") {
+                prefs[K.PREF_PROVIDER] = "FSX_PRECISION"
+                prefs[K.ACQUISITION_MODE] = AcquisitionMode.FSX_SMART_DOWNLOAD.name
+            }
+            val disabled = prefs[K.DISABLED_PROV]
+            if (disabled != null && ("SPOTIDOWN" in disabled || "ITUNES" in disabled)) {
+                prefs[K.DISABLED_PROV] = disabled - setOf("SPOTIDOWN", "ITUNES")
+            }
+        }
     }
 }

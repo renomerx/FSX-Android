@@ -15,6 +15,9 @@ enum class PlayerThemePreference { DEFAULT, MINIMAL, GRADIENT, BLUR, VINYL, FULL
 enum class ViewMode               { LIST, GRID, COMPACT_LIST }
 enum class ReplayGainMode         { OFF, TRACK, ALBUM, AUTO }
 enum class StorageOrganizationMode { ARTIST_ALBUM, FLAT, ARTIST_ONLY }
+enum class AcquisitionMode { FSX_SMART_DOWNLOAD, MANUAL_SOURCE_SELECTION, ARCHIVE_ORG_ONLY, DIRECT_URL_ONLY }
+enum class DuplicatePolicy { SKIP_EXISTING, KEEP_BOTH_MANAGED }
+enum class ArtworkQualityPreference { HIGH_RES_600, STANDARD_300, NONE }
 
 interface FsxPreferences {
     val themeMode: Flow<FsxThemeMode>
@@ -93,14 +96,8 @@ interface FsxPreferences {
     val maxDownloadSizeMb: Flow<Int>
     suspend fun setMaxDownloadSizeMb(limitMb: Int)
 
-    val spotidownCandidateEnabled: Flow<Boolean>
-    suspend fun setSpotidownCandidateEnabled(enabled: Boolean)
-
-    val spotidownGatewayUrl: Flow<String>
-    suspend fun setSpotidownGatewayUrl(url: String)
-
-    val spotidownProbePublicSite: Flow<Boolean>
-    suspend fun setSpotidownProbePublicSite(enabled: Boolean)
+    val acquisitionMode: Flow<AcquisitionMode>
+    suspend fun setAcquisitionMode(mode: AcquisitionMode)
 
     val preferredProvider: Flow<String>
     suspend fun setPreferredProvider(providerName: String)
@@ -117,15 +114,50 @@ interface FsxPreferences {
     val wifiOnlyDownloads: Flow<Boolean>
     suspend fun setWifiOnlyDownloads(wifiOnly: Boolean)
 
+    val autoRetryFailedDownloads: Flow<Boolean>
+    suspend fun setAutoRetryFailedDownloads(enabled: Boolean)
+
+    val enableHttpRangeResume: Flow<Boolean>
+    suspend fun setEnableHttpRangeResume(enabled: Boolean)
+
     val storageOrganizationMode: Flow<StorageOrganizationMode>
     suspend fun setStorageOrganizationMode(mode: StorageOrganizationMode)
+
+    val duplicatePolicy: Flow<DuplicatePolicy>
+    suspend fun setDuplicatePolicy(policy: DuplicatePolicy)
 
     val preferredDownloadQuality: Flow<String>
     suspend fun setPreferredDownloadQuality(quality: String)
 
+    val preserveOriginalAudioFormat: Flow<Boolean>
+    suspend fun setPreserveOriginalAudioFormat(preserve: Boolean)
+
+    val convertToMp3Enabled: Flow<Boolean>
+    suspend fun setConvertToMp3Enabled(enabled: Boolean)
+
+    val mp3BitrateKbps: Flow<Int>
+    suspend fun setMp3BitrateKbps(bitrateKbps: Int)
+
+    val autoMetadataEnrichment: Flow<Boolean>
+    suspend fun setAutoMetadataEnrichment(enabled: Boolean)
+
     val embedArtworkAndTags: Flow<Boolean>
     suspend fun setEmbedArtworkAndTags(enabled: Boolean)
 
+    val artworkQualityPreference: Flow<ArtworkQualityPreference>
+    suspend fun setArtworkQualityPreference(quality: ArtworkQualityPreference)
+
+    val autoLibrarySync: Flow<Boolean>
+    suspend fun setAutoLibrarySync(enabled: Boolean)
+
+    val downloadNotificationsEnabled: Flow<Boolean>
+    suspend fun setDownloadNotificationsEnabled(enabled: Boolean)
+
     val providerFallbackEnabled: Flow<Boolean>
     suspend fun setProviderFallbackEnabled(enabled: Boolean)
+
+    val searchDebounceMs: Flow<Long>
+    suspend fun setSearchDebounceMs(ms: Long)
+
+    suspend fun migrateLegacyAcquisitionPreferences()
 }

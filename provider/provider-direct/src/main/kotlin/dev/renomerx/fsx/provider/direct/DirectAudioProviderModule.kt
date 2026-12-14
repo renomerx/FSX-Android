@@ -2,7 +2,7 @@
  * Copyright (C) 2024 Renomerx
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
-package dev.renomerx.fsx.provider.spotidown
+package dev.renomerx.fsx.provider.direct
 
 import dagger.Binds
 import dagger.Module
