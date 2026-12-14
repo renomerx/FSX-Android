@@ -25,9 +25,13 @@ dependencies {
     implementation(project(":core:core-model"))
     implementation(project(":core:core-common"))
     implementation(project(":core:core-database"))
+    implementation(project(":core:core-datastore"))
+    implementation(project(":core:core-provider"))
     implementation(project(":core:core-scanner"))
 
     implementation(libs.bundles.media3)
+    implementation(libs.media3.datasource.okhttp)
+    implementation(libs.bundles.ktor)
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
     implementation(libs.kotlinx.coroutines.android)

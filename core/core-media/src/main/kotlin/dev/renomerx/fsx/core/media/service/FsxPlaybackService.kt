@@ -5,7 +5,10 @@
 package dev.renomerx.fsx.core.media.service
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import androidx.annotation.OptIn
@@ -17,6 +20,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
@@ -24,14 +28,25 @@ import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import dagger.hilt.android.AndroidEntryPoint
+import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.database.dao.SongDao
 import dev.renomerx.fsx.core.database.mapper.toDomain
+import dev.renomerx.fsx.core.datastore.FsxPreferences
+import dev.renomerx.fsx.core.datastore.OnlinePlaybackQuality
+import dev.renomerx.fsx.core.media.cache.PlaybackCacheManager
 import dev.renomerx.fsx.core.media.queue.QueueManager
 import dev.renomerx.fsx.core.media.state.PersistedPlaybackState
 import dev.renomerx.fsx.core.media.state.PlaybackStateStore
+import dev.renomerx.fsx.core.model.LyricsStatus
 import dev.renomerx.fsx.core.model.RepeatMode
 import dev.renomerx.fsx.core.model.ShuffleMode
 import dev.renomerx.fsx.core.model.Song
+import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,10 +62,18 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import javax.inject.Inject
 
+data class OnlinePlaybackStatus(
+    val isResolving: Boolean = false,
+    val activeTitle: String? = null,
+    val sourcePlatform: String? = null,
+    val errorMessage: String? = null,
+)
+
 /**
  * Single authoritative Media3 [MediaSessionService] for FSX playback.
- * Owns the [ExoPlayer], [MediaSession], audio focus / noisy handling, queue synchronization
- * with [QueueManager], error recovery, and debounced [PlaybackStateStore] persistence.
+ * Owns the [ExoPlayer], [MediaSession], [PlaybackCacheManager] SimpleCache source,
+ * lazy remote stream resolution, queue synchronization with [QueueManager], error recovery,
+ * and debounced [PlaybackStateStore] persistence.
  */
 @OptIn(UnstableApi::class)
 @AndroidEntryPoint
@@ -59,6 +82,9 @@ class FsxPlaybackService : MediaSessionService() {
     @Inject lateinit var queueManager: QueueManager
     @Inject lateinit var playbackStateStore: PlaybackStateStore
     @Inject lateinit var songDao: SongDao
+    @Inject lateinit var playbackCacheManager: PlaybackCacheManager
+    @Inject lateinit var extractionAdapter: PermittedExtractionAdapter
+    @Inject lateinit var preferences: FsxPreferences
 
     private lateinit var player: ExoPlayer
     private lateinit var mediaSession: MediaSession
@@ -66,6 +92,9 @@ class FsxPlaybackService : MediaSessionService() {
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var persistJob: Job? = null
+    private var remoteResolveJob: Job? = null
+    private val resolveGeneration = AtomicLong(0L)
+    private val retriedExpiredKeys = Collections.synchronizedSet(mutableSetOf<String>())
     private var lastRecordedPlaySongId: Long = -1L
 
     companion object {
@@ -80,6 +109,10 @@ class FsxPlaybackService : MediaSessionService() {
         const val CMD_SAVE_STATE = "fsx_save_state"
         const val CMD_GET_AUDIO_SESSION = "fsx_get_audio_session"
 
+        const val CMD_PLAY_REMOTE_MEDIA = "fsx_play_remote_media"
+        const val CMD_ADD_REMOTE_NEXT = "fsx_add_remote_next"
+        const val CMD_ADD_REMOTE_TO_QUEUE = "fsx_add_remote_to_queue"
+
         const val ARG_SONG_IDS = "song_ids"
         const val ARG_INDEX = "index"
         const val ARG_FROM_INDEX = "from_index"
@@ -87,13 +120,32 @@ class FsxPlaybackService : MediaSessionService() {
         const val ARG_REPEAT_MODE = "repeat_mode"
         const val ARG_AUDIO_SESSION_ID = "audio_session_id"
 
+        const val ARG_REMOTE_CANONICAL_ID = "remote_canonical_id"
+        const val ARG_REMOTE_TITLE = "remote_title"
+        const val ARG_REMOTE_ARTIST = "remote_artist"
+        const val ARG_REMOTE_ALBUM = "remote_album"
+        const val ARG_REMOTE_ARTWORK = "remote_artwork"
+        const val ARG_REMOTE_DURATION_MS = "remote_duration_ms"
+        const val ARG_REMOTE_STREAM_URL = "remote_stream_url"
+        const val ARG_REMOTE_EXTRACTOR_URL = "remote_extractor_url"
+        const val ARG_REMOTE_FORMAT_ID = "remote_format_id"
+        const val ARG_REMOTE_MIME = "remote_mime"
+        const val ARG_REMOTE_PLATFORM = "remote_platform"
+        const val ARG_REMOTE_PROVIDER = "remote_provider"
+        const val ARG_REMOTE_TRACK_ID = "remote_track_id"
+        const val ARG_REMOTE_ISRC = "remote_isrc"
+
         private const val PERSIST_DEBOUNCE_MS = 1_500L
 
         private val _playbackError = MutableStateFlow<String?>(null)
         val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
 
+        private val _onlineStatus = MutableStateFlow(OnlinePlaybackStatus())
+        val onlineStatus: StateFlow<OnlinePlaybackStatus> = _onlineStatus.asStateFlow()
+
         fun clearPlaybackError() {
             _playbackError.value = null
+            _onlineStatus.value = _onlineStatus.value.copy(errorMessage = null)
         }
     }
 
@@ -106,7 +158,11 @@ class FsxPlaybackService : MediaSessionService() {
     }
 
     private fun buildPlayer() {
+        val cachedMediaSourceFactory = DefaultMediaSourceFactory(this)
+            .setDataSourceFactory(playbackCacheManager.cacheDataSourceFactory)
+
         player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(cachedMediaSourceFactory)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -125,7 +181,13 @@ class FsxPlaybackService : MediaSessionService() {
                     queueManager.setCurrentIndex(index)
                 }
                 _playbackError.value = null
+                val activeSong = queueManager.state.value.currentSong
+                if (activeSong != null && activeSong.isRemoteStream && activeSong.contentUri.isBlank() && !activeSong.streamExtractorUrl.isNullOrBlank()) {
+                    // Queue advanced to an unresolved remote queue entry -> resolve lazily now
+                    resolveAndPlayRemoteSong(activeSong, replaceIndex = index, autoPlay = true)
+                }
                 recordPlayIfStarted(mediaItem)
+                playbackCacheManager.refreshCacheUsage()
                 persistDebounced()
             }
 
@@ -162,6 +224,29 @@ class FsxPlaybackService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val currentSong = queueManager.state.value.currentSong
+                val cacheKey = currentSong?.remoteCacheKey
+                val isHttpBadStatus = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                if (isHttpBadStatus &&
+                    currentSong != null &&
+                    currentSong.isRemoteStream &&
+                    !currentSong.streamExtractorUrl.isNullOrBlank() &&
+                    cacheKey != null &&
+                    retriedExpiredKeys.add(cacheKey)
+                ) {
+                    val resumePos = player.currentPosition.coerceAtLeast(0L)
+                    val idx = player.currentMediaItemIndex.coerceAtLeast(0)
+                    Timber.i("Remote playback stream may have expired for ${currentSong.title}; re-resolving fresh URL at pos=$resumePos")
+                    resolveAndPlayRemoteSong(
+                        song = currentSong.copy(contentUri = ""),
+                        replaceIndex = idx,
+                        resumePositionMs = resumePos,
+                        autoPlay = true,
+                    )
+                    return
+                }
+
                 val songTitle = player.currentMediaItem?.mediaMetadata?.title?.toString()
                 val msg = buildString {
                     append("Unable to play")
@@ -170,6 +255,7 @@ class FsxPlaybackService : MediaSessionService() {
                 }
                 Timber.e(error, "Playback error at index ${player.currentMediaItemIndex}")
                 _playbackError.value = msg
+                _onlineStatus.value = _onlineStatus.value.copy(isResolving = false, errorMessage = msg)
 
                 // Safe error recovery: advance to next playable item if available, otherwise stop cleanly
                 val currentIdx = player.currentMediaItemIndex
@@ -250,7 +336,7 @@ class FsxPlaybackService : MediaSessionService() {
 
     private fun recordPlayIfStarted(mediaItem: MediaItem?) {
         val songId = mediaItem?.mediaId?.toLongOrNull() ?: return
-        if (!player.isPlaying || songId == lastRecordedPlaySongId) return
+        if (songId <= 0L || !player.isPlaying || songId == lastRecordedPlaySongId) return
         lastRecordedPlaySongId = songId
         persistScope.launch {
             runCatching { songDao.incrementPlayCount(songId, System.currentTimeMillis()) }
@@ -309,21 +395,28 @@ class FsxPlaybackService : MediaSessionService() {
     private fun captureStateSnapshot(): PersistedPlaybackState? {
         if (!::player.isInitialized) return null
         val q = queueManager.state.value
+        val localActive = q.activeQueue.filter { !it.isRemoteStream && it.id > 0L }
+        val localOrig = q.originalQueue.filter { !it.isRemoteStream && it.id > 0L }
+        val currentLocal = q.currentSong?.takeIf { !it.isRemoteStream && it.id > 0L }
         return PersistedPlaybackState(
-            currentSongId = q.currentSong?.id ?: -1L,
-            currentPosition = player.currentPosition.coerceAtLeast(0L),
-            currentIndex = player.currentMediaItemIndex.coerceAtLeast(0),
+            currentSongId = currentLocal?.id ?: -1L,
+            currentPosition = if (currentLocal != null) player.currentPosition.coerceAtLeast(0L) else 0L,
+            currentIndex = if (currentLocal != null) localActive.indexOfFirst { it.id == currentLocal.id }.coerceAtLeast(0) else 0,
             shuffleMode = q.shuffleMode,
             repeatMode = q.repeatMode,
-            queueSongIds = q.activeQueue.map { it.id },
-            originalQueueSongIds = q.originalQueue.map { it.id },
+            queueSongIds = localActive.map { it.id },
+            originalQueueSongIds = localOrig.map { it.id },
             playbackSpeed = player.playbackParameters.speed,
         )
     }
 
     private fun Song.toMediaItem(): MediaItem = MediaItem.Builder()
         .setMediaId(id.toString())
-        .setUri(contentUri)
+        .apply {
+            if (contentUri.isNotBlank()) setUri(contentUri) else setUri(Uri.EMPTY)
+            if (!remoteCacheKey.isNullOrBlank()) setCustomCacheKey(remoteCacheKey)
+            if (!remoteMimeType.isNullOrBlank()) setMimeType(remoteMimeType)
+        }
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(title)
@@ -357,6 +450,7 @@ class FsxPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         persistJob?.cancel()
+        remoteResolveJob?.cancel()
         val snapshot = captureStateSnapshot()
         if (snapshot != null) {
             persistScope.launch(NonCancellable) {
@@ -385,6 +479,9 @@ class FsxPlaybackService : MediaSessionService() {
                 .add(SessionCommand(CMD_SET_REPEAT_MODE, Bundle.EMPTY))
                 .add(SessionCommand(CMD_SAVE_STATE, Bundle.EMPTY))
                 .add(SessionCommand(CMD_GET_AUDIO_SESSION, Bundle.EMPTY))
+                .add(SessionCommand(CMD_PLAY_REMOTE_MEDIA, Bundle.EMPTY))
+                .add(SessionCommand(CMD_ADD_REMOTE_NEXT, Bundle.EMPTY))
+                .add(SessionCommand(CMD_ADD_REMOTE_TO_QUEUE, Bundle.EMPTY))
                 .build()
             return MediaSession.ConnectionResult.accept(
                 cmds,
@@ -400,6 +497,9 @@ class FsxPlaybackService : MediaSessionService() {
         ): ListenableFuture<SessionResult> {
             when (customCommand.customAction) {
                 CMD_SET_QUEUE -> {
+                    remoteResolveJob?.cancel()
+                    resolveGeneration.incrementAndGet()
+                    _onlineStatus.value = OnlinePlaybackStatus()
                     val ids = args.getLongArray(ARG_SONG_IDS) ?: return ok()
                     val idx = args.getInt(ARG_INDEX, 0)
                     serviceScope.launch {
@@ -427,11 +527,49 @@ class FsxPlaybackService : MediaSessionService() {
                 CMD_PLAY_SONG_AT_INDEX -> {
                     val i = args.getInt(ARG_INDEX, 0)
                     if (i in 0 until player.mediaItemCount) {
-                        player.seekTo(i, 0L)
-                        player.play()
-                        queueManager.setCurrentIndex(i)
-                        persistDebounced()
+                        val target = queueManager.state.value.activeQueue.getOrNull(i)
+                        if (target != null && target.isRemoteStream && target.contentUri.isBlank() && !target.streamExtractorUrl.isNullOrBlank()) {
+                            resolveAndPlayRemoteSong(target, replaceIndex = i, autoPlay = true)
+                        } else {
+                            player.seekTo(i, 0L)
+                            player.play()
+                            queueManager.setCurrentIndex(i)
+                            persistDebounced()
+                        }
                     }
+                }
+
+                CMD_PLAY_REMOTE_MEDIA -> {
+                    val remoteSong = bundleToRemoteSong(args) ?: return ok()
+                    retriedExpiredKeys.remove(remoteSong.remoteCacheKey)
+                    queueManager.setQueue(listOf(remoteSong), 0)
+                    if (remoteSong.contentUri.startsWith("https://", true) && remoteSong.streamExtractorUrl.isNullOrBlank()) {
+                        player.setMediaItems(listOf(remoteSong.toMediaItem()), 0, 0L)
+                        player.prepare()
+                        player.play()
+                        _onlineStatus.value = OnlinePlaybackStatus(
+                            isResolving = false,
+                            activeTitle = remoteSong.title,
+                            sourcePlatform = remoteSong.sourcePlatform,
+                        )
+                    } else {
+                        player.setMediaItems(listOf(remoteSong.toMediaItem()), 0, 0L)
+                        player.pause()
+                        resolveAndPlayRemoteSong(remoteSong, replaceIndex = 0, autoPlay = true)
+                    }
+                }
+
+                CMD_ADD_REMOTE_NEXT -> {
+                    val remoteSong = bundleToRemoteSong(args) ?: return ok()
+                    val insertAt = (player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount)
+                    queueManager.addNext(remoteSong)
+                    player.addMediaItem(insertAt, remoteSong.toMediaItem())
+                }
+
+                CMD_ADD_REMOTE_TO_QUEUE -> {
+                    val remoteSong = bundleToRemoteSong(args) ?: return ok()
+                    queueManager.addToQueue(remoteSong)
+                    player.addMediaItem(remoteSong.toMediaItem())
                 }
 
                 CMD_ADD_TO_QUEUE -> {
@@ -517,5 +655,206 @@ class FsxPlaybackService : MediaSessionService() {
 
         private fun ok(): ListenableFuture<SessionResult> =
             Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+    }
+
+    private fun bundleToRemoteSong(args: Bundle): Song? {
+        val canonicalId = args.getString(ARG_REMOTE_CANONICAL_ID)?.takeIf { it.isNotBlank() } ?: return null
+        val title = args.getString(ARG_REMOTE_TITLE)?.takeIf { it.isNotBlank() } ?: "Unknown Title"
+        val artist = args.getString(ARG_REMOTE_ARTIST)?.takeIf { it.isNotBlank() } ?: "Unknown Artist"
+        val album = args.getString(ARG_REMOTE_ALBUM)?.takeIf { it.isNotBlank() } ?: ""
+        val artwork = args.getString(ARG_REMOTE_ARTWORK)?.takeIf { it.isNotBlank() }
+        val duration = args.getLong(ARG_REMOTE_DURATION_MS, 0L).coerceAtLeast(0L)
+        val directStreamUrl = args.getString(ARG_REMOTE_STREAM_URL)?.takeIf { it.startsWith("https://", true) }.orEmpty()
+        val extractorTargetUrl = args.getString(ARG_REMOTE_EXTRACTOR_URL)?.takeIf { it.startsWith("https://", true) }
+        val formatId = args.getString(ARG_REMOTE_FORMAT_ID)?.takeIf { it.isNotBlank() }
+        val mime = args.getString(ARG_REMOTE_MIME)?.takeIf { it.isNotBlank() }
+        val platform = args.getString(ARG_REMOTE_PLATFORM)?.takeIf { it.isNotBlank() }
+        val provider = args.getString(ARG_REMOTE_PROVIDER)?.takeIf { it.isNotBlank() } ?: "EXTRACTOR"
+        val sourceTrackId = args.getString(ARG_REMOTE_TRACK_ID)?.takeIf { it.isNotBlank() }
+        val isrc = args.getString(ARG_REMOTE_ISRC)?.takeIf { it.isNotBlank() }
+        if (directStreamUrl.isBlank() && extractorTargetUrl.isNullOrBlank()) return null
+
+        val stableNegativeId = -(abs(canonicalId.hashCode().toLong()).coerceAtLeast(10_000L))
+        val cacheKey = "fsx_${canonicalId}_${formatId ?: "auto"}"
+        return Song(
+            id = stableNegativeId,
+            title = title,
+            sortTitle = title.lowercase(),
+            album = album,
+            albumId = -abs(album.hashCode().toLong()).coerceAtLeast(1L),
+            albumArtist = artist,
+            artist = artist,
+            artists = listOf(artist),
+            composer = null,
+            genre = null,
+            genres = emptyList(),
+            year = null,
+            releaseDate = null,
+            trackNumber = null,
+            discNumber = null,
+            duration = duration,
+            bitrate = null,
+            sampleRate = null,
+            channelCount = null,
+            codec = mime,
+            fileSize = 0L,
+            filePath = "",
+            folderPath = "",
+            fileName = "",
+            contentUri = directStreamUrl,
+            artworkUri = artwork,
+            hasEmbeddedArt = false,
+            hasExternalArt = false,
+            lyricsStatus = LyricsStatus.UNKNOWN,
+            hasEmbeddedLyrics = false,
+            replayGain = null,
+            bpm = null,
+            comment = null,
+            grouping = null,
+            dateAdded = System.currentTimeMillis(),
+            dateModified = System.currentTimeMillis(),
+            playCount = 0,
+            lastPlayed = null,
+            isFavorite = false,
+            favoriteDate = null,
+            isHidden = false,
+            isAvailable = true,
+            sourceProvider = provider,
+            sourceTrackId = sourceTrackId,
+            isrc = isrc,
+            isRemoteStream = true,
+            streamExtractorUrl = extractorTargetUrl,
+            preferredFormatId = formatId,
+            remoteMimeType = mime,
+            remoteCacheKey = cacheKey,
+            sourcePlatform = platform,
+        )
+    }
+
+    private fun resolveAndPlayRemoteSong(
+        song: Song,
+        replaceIndex: Int,
+        resumePositionMs: Long = 0L,
+        autoPlay: Boolean = true,
+    ) {
+        val targetUrl = song.streamExtractorUrl ?: return
+        remoteResolveJob?.cancel()
+        val myGen = resolveGeneration.incrementAndGet()
+        _playbackError.value = null
+        _onlineStatus.value = OnlinePlaybackStatus(
+            isResolving = true,
+            activeTitle = song.title,
+            sourcePlatform = song.sourcePlatform,
+            errorMessage = null,
+        )
+
+        remoteResolveJob = serviceScope.launch {
+            try {
+                val wifiOnly = runCatching { preferences.wifiOnlyStreaming.first() }.getOrDefault(false)
+                if (wifiOnly && !isUnmeteredNetworkAvailable()) {
+                    if (myGen != resolveGeneration.get()) return@launch
+                    val errMsg = "Wi-Fi-only online playback is enabled in Settings."
+                    _playbackError.value = errMsg
+                    _onlineStatus.value = OnlinePlaybackStatus(
+                        isResolving = false,
+                        activeTitle = song.title,
+                        sourcePlatform = song.sourcePlatform,
+                        errorMessage = errMsg,
+                    )
+                    return@launch
+                }
+
+                val qualityPref = runCatching { preferences.onlinePlaybackQuality.first() }
+                    .getOrDefault(OnlinePlaybackQuality.AUTO)
+                val preferLow = qualityPref == OnlinePlaybackQuality.DATA_SAVER
+
+                val resolvedRes = withContext(Dispatchers.IO) {
+                    extractionAdapter.resolvePlayableStream(
+                        targetUrl = targetUrl,
+                        canonicalId = song.remoteCacheKey ?: song.id.toString(),
+                        preferredFormatId = song.preferredFormatId,
+                        preferLowBitrate = preferLow,
+                    )
+                }
+
+                if (myGen != resolveGeneration.get()) return@launch
+
+                when (resolvedRes) {
+                    is FsxResult.Success -> {
+                        val stream = resolvedRes.data
+                        val updatedSong = song.copy(
+                            contentUri = stream.streamUrl,
+                            remoteMimeType = stream.mimeType ?: song.remoteMimeType,
+                            duration = stream.durationMs ?: song.duration,
+                            artworkUri = song.artworkUri ?: stream.artworkUrl,
+                            bitrate = stream.bitrateKbps ?: song.bitrate,
+                            sourcePlatform = stream.sourcePlatform ?: song.sourcePlatform,
+                        )
+                        val curQueue = queueManager.state.value.activeQueue.toMutableList()
+                        val idx = replaceIndex.coerceIn(0, (curQueue.size - 1).coerceAtLeast(0))
+                        if (idx in curQueue.indices) {
+                            curQueue[idx] = updatedSong
+                            queueManager.restoreState(
+                                songs = curQueue,
+                                currentIndex = idx,
+                                shuffleMode = queueManager.state.value.shuffleMode,
+                                repeatMode = queueManager.state.value.repeatMode,
+                                originalSongs = curQueue,
+                            )
+                        }
+                        if (idx < player.mediaItemCount) {
+                            player.replaceMediaItem(idx, updatedSong.toMediaItem())
+                            player.seekTo(idx, resumePositionMs)
+                        } else {
+                            player.setMediaItems(listOf(updatedSong.toMediaItem()), 0, resumePositionMs)
+                        }
+                        player.prepare()
+                        if (autoPlay) player.play()
+                        _onlineStatus.value = OnlinePlaybackStatus(
+                            isResolving = false,
+                            activeTitle = updatedSong.title,
+                            sourcePlatform = updatedSong.sourcePlatform,
+                            errorMessage = null,
+                        )
+                    }
+                    is FsxResult.Error -> {
+                        val msg = resolvedRes.userMessage()
+                        _playbackError.value = msg
+                        _onlineStatus.value = OnlinePlaybackStatus(
+                            isResolving = false,
+                            activeTitle = song.title,
+                            sourcePlatform = song.sourcePlatform,
+                            errorMessage = msg,
+                        )
+                    }
+                    is FsxResult.Loading -> Unit
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (myGen != resolveGeneration.get()) return@launch
+                val msg = "Online stream resolution failed: ${e.message ?: "network error"}"
+                _playbackError.value = msg
+                _onlineStatus.value = OnlinePlaybackStatus(
+                    isResolving = false,
+                    activeTitle = song.title,
+                    sourcePlatform = song.sourcePlatform,
+                    errorMessage = msg,
+                )
+            }
+        }
+    }
+
+    private fun isUnmeteredNetworkAvailable(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        return try {
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        } catch (_: SecurityException) {
+            true
+        }
     }
 }

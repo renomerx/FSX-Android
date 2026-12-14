@@ -215,6 +215,16 @@ fun FsxApp(
                             playerViewModel.playQueue(listOf(song), 0)
                             showFullPlayer = true
                         },
+                        onPlayOnlineTrack = { req ->
+                            playerViewModel.playRemoteTrack(req)
+                            showFullPlayer = true
+                        },
+                        onAddRemoteNext = { req ->
+                            playerViewModel.addRemoteNext(req)
+                        },
+                        onAddRemoteToQueue = { req ->
+                            playerViewModel.addRemoteToQueue(req)
+                        },
                         onOpenDownloads  = { navigateTab("downloads") },
                         onOpenSettings   = { navController.navigate("settings") },
                     )
@@ -276,6 +286,7 @@ fun FsxApp(
                 onToggleShuffle  = playerViewModel::toggleShuffle,
                 onCycleRepeat    = playerViewModel::cycleRepeatMode,
                 onToggleFavorite = { playerViewModel.toggleFavorite(playerState.currentSong) },
+                onSaveOffline    = { playerViewModel.saveCurrentRemoteTrackOffline() },
                 modifier         = Modifier.fillMaxSize(),
             )
         }

@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -36,7 +37,9 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -80,6 +83,7 @@ fun FullPlayerScreen(
     onCollapse: () -> Unit, onPlayPause: () -> Unit, onNext: () -> Unit,
     onPrevious: () -> Unit, onSeek: (Float) -> Unit, onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit, onToggleFavorite: () -> Unit,
+    onSaveOffline: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val song    = uiState.currentSong
@@ -121,11 +125,30 @@ fun FullPlayerScreen(
             Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onCollapse) { Icon(Icons.Filled.KeyboardArrowDown, "Collapse", tint = FsxColors.TextSecondary, modifier = Modifier.size(30.dp)) }
                 Spacer(Modifier.weight(1f))
-                Text("NOW PLAYING", style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 2.sp), color = FsxColors.TextTertiary)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("NOW PLAYING", style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 2.sp), color = FsxColors.TextTertiary)
+                    if (song?.isRemoteStream == true) {
+                        Text(
+                            text = when {
+                                uiState.isResolvingOnline -> "Resolving ${song.sourcePlatform ?: "online stream"}…"
+                                uiState.isBuffering -> "Buffering • ${song.sourcePlatform ?: "Online"}"
+                                else -> "Online Stream • ${song.sourcePlatform ?: "FSX"}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FsxColors.EmeraldAccent,
+                        )
+                    }
+                }
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = onToggleFavorite) {
-                    Icon(if (song?.isFavorite == true) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, "Fav",
-                        tint = if (song?.isFavorite == true) FsxColors.FavoriteActive else FsxColors.ControlInactive)
+                if (song?.isRemoteStream == true && onSaveOffline != null) {
+                    IconButton(onClick = onSaveOffline) {
+                        Icon(Icons.Filled.Download, "Save Offline", tint = FsxColors.EmeraldAccent)
+                    }
+                } else {
+                    IconButton(onClick = onToggleFavorite) {
+                        Icon(if (song?.isFavorite == true) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, "Fav",
+                            tint = if (song?.isFavorite == true) FsxColors.FavoriteActive else FsxColors.ControlInactive)
+                    }
                 }
             }
 
@@ -210,8 +233,12 @@ fun FullPlayerScreen(
                     Icon(Icons.Filled.SkipPrevious, "Prev", tint = Color.White, modifier = Modifier.size(36.dp))
                 }
                 Box(Modifier.size(68.dp).clip(CircleShape).background(Color.White).clickable(onClick = onPlayPause), contentAlignment = Alignment.Center) {
-                    Icon(if (uiState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        if (uiState.isPlaying) "Pause" else "Play", tint = Color.Black, modifier = Modifier.size(38.dp))
+                    if (uiState.isResolvingOnline) {
+                        CircularProgressIndicator(modifier = Modifier.size(30.dp), strokeWidth = 3.dp, color = Color.Black)
+                    } else {
+                        Icon(if (uiState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            if (uiState.isPlaying) "Pause" else "Play", tint = Color.Black, modifier = Modifier.size(38.dp))
+                    }
                 }
                 IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
                     Icon(Icons.Filled.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(36.dp))

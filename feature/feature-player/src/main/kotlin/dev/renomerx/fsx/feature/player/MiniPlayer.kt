@@ -39,7 +39,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -143,7 +145,12 @@ fun MiniPlayer(
                             overflow   = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text     = song.displayArtist,
+                            text = when {
+                                uiState.isResolvingOnline -> "Resolving online audio…"
+                                uiState.isBuffering -> "Buffering stream • ${song.sourcePlatform ?: song.displayArtist}"
+                                song.isRemoteStream -> "Online • ${song.displayArtist}"
+                                else -> song.displayArtist
+                            },
                             style    = MaterialTheme.typography.bodySmall,
                             color    = FsxColors.TextSecondary,
                             maxLines = 1,
@@ -152,14 +159,22 @@ fun MiniPlayer(
                     }
 
                     // ── Controls ───────────────────────────────────
-                    IconButton(onClick = onPlayPause) {
-                        Icon(
-                            imageVector        = if (uiState.isPlaying)
-                                Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (uiState.isPlaying) "Pause" else "Play",
-                            tint               = FsxColors.ControlActive,
-                            modifier           = Modifier.size(26.dp),
+                    if (uiState.isResolvingOnline || uiState.isBuffering) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = FsxColors.EmeraldAccent,
                         )
+                    } else {
+                        IconButton(onClick = onPlayPause) {
+                            Icon(
+                                imageVector        = if (uiState.isPlaying)
+                                    Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (uiState.isPlaying) "Pause" else "Play",
+                                tint               = FsxColors.ControlActive,
+                                modifier           = Modifier.size(26.dp),
+                            )
+                        }
                     }
                     IconButton(onClick = onNext) {
                         Icon(

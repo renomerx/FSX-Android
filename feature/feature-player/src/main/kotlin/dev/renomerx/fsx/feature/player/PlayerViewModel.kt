@@ -16,11 +16,15 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.media.queue.QueueManager
 import dev.renomerx.fsx.core.media.service.FsxPlaybackService
+import dev.renomerx.fsx.core.model.RemoteTrackPlaybackRequest
 import dev.renomerx.fsx.core.model.RepeatMode
 import dev.renomerx.fsx.core.model.ShuffleMode
 import dev.renomerx.fsx.core.model.Song
+import dev.renomerx.fsx.core.scanner.download.DownloadRepository
+import dev.renomerx.fsx.core.scanner.download.DownloadRequest
 import dev.renomerx.fsx.core.scanner.repository.SongRepository
 import dev.renomerx.fsx.feature.player.visualizer.LiquidVisualizerState
 import dev.renomerx.fsx.feature.player.visualizer.VisualizerEngine
@@ -48,6 +52,10 @@ data class PlayerUiState(
     val playbackSpeed: Float = 1.0f,
     val isConnected: Boolean = false,
     val playbackError: String? = null,
+    val isResolvingOnline: Boolean = false,
+    val isBuffering: Boolean = false,
+    val onlineSourcePlatform: String? = null,
+    val onlineActionNotice: String? = null,
 ) {
     val progress: Float get() = if (duration > 0L) position.toFloat() / duration.toFloat() else 0f
 }
@@ -58,6 +66,7 @@ class PlayerViewModel @Inject constructor(
     private val queueManager: QueueManager,
     private val songRepository: SongRepository,
     private val artworkColorExtractor: ArtworkColorExtractor,
+    private val downloadRepository: DownloadRepository,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlayerUiState())
@@ -95,6 +104,7 @@ class PlayerViewModel @Inject constructor(
             _uiState.update {
                 it.copy(
                     isPlaying = ctrl.isPlaying,
+                    isBuffering = state == Player.STATE_BUFFERING,
                     duration = ctrl.duration.takeIf { d -> d > 0L } ?: it.duration,
                 )
             }
@@ -155,6 +165,17 @@ class PlayerViewModel @Inject constructor(
         viewModelScope.launch {
             FsxPlaybackService.playbackError.collect { err ->
                 _uiState.update { it.copy(playbackError = err) }
+            }
+        }
+        viewModelScope.launch {
+            FsxPlaybackService.onlineStatus.collect { status ->
+                _uiState.update {
+                    it.copy(
+                        isResolvingOnline = status.isResolving,
+                        onlineSourcePlatform = status.sourcePlatform,
+                        playbackError = status.errorMessage ?: it.playbackError,
+                    )
+                }
             }
         }
     }
@@ -343,6 +364,96 @@ class PlayerViewModel @Inject constructor(
         )
     }
 
+    fun playRemoteTrack(request: RemoteTrackPlaybackRequest) {
+        val ctrl = controller ?: return
+        FsxPlaybackService.clearPlaybackError()
+        _uiState.update {
+            it.copy(
+                isResolvingOnline = !request.extractorTargetUrl.isNullOrBlank() && request.directStreamUrl.isNullOrBlank(),
+                onlineSourcePlatform = request.sourcePlatform,
+                onlineActionNotice = null,
+            )
+        }
+        ctrl.sendCustomCommand(
+            SessionCommand(FsxPlaybackService.CMD_PLAY_REMOTE_MEDIA, Bundle.EMPTY),
+            request.toCommandBundle(),
+        )
+    }
+
+    fun addRemoteNext(request: RemoteTrackPlaybackRequest) {
+        val ctrl = controller ?: return
+        ctrl.sendCustomCommand(
+            SessionCommand(FsxPlaybackService.CMD_ADD_REMOTE_NEXT, Bundle.EMPTY),
+            request.toCommandBundle(),
+        )
+        _uiState.update { it.copy(onlineActionNotice = "Playing '${request.title}' next") }
+    }
+
+    fun addRemoteToQueue(request: RemoteTrackPlaybackRequest) {
+        val ctrl = controller ?: return
+        ctrl.sendCustomCommand(
+            SessionCommand(FsxPlaybackService.CMD_ADD_REMOTE_TO_QUEUE, Bundle.EMPTY),
+            request.toCommandBundle(),
+        )
+        _uiState.update { it.copy(onlineActionNotice = "Added '${request.title}' to queue") }
+    }
+
+    fun saveCurrentRemoteTrackOffline() {
+        val song = _uiState.value.currentSong ?: return
+        if (!song.isRemoteStream) return
+        val targetUrl = song.streamExtractorUrl ?: song.contentUri.takeIf { it.startsWith("https://", true) } ?: return
+        val backend = if (!song.streamExtractorUrl.isNullOrBlank()) "YTDLP_EXTRACTOR" else "HTTP"
+        viewModelScope.launch {
+            when (
+                val res = downloadRepository.queueDownload(
+                    DownloadRequest(
+                        title = song.title,
+                        artist = song.displayArtist,
+                        album = song.album.takeIf { it.isNotBlank() },
+                        artworkUrl = song.artworkUri,
+                        downloadUrl = targetUrl,
+                        providerName = song.sourceProvider ?: "EXTRACTOR",
+                        sourceTrackId = song.sourceTrackId,
+                        durationMs = song.duration.takeIf { it > 0L },
+                        isrc = song.isrc,
+                        executionBackend = backend,
+                        selectedFormatId = song.preferredFormatId,
+                        sourcePlatform = song.sourcePlatform,
+                    )
+                )
+            ) {
+                is FsxResult.Success -> _uiState.update {
+                    it.copy(onlineActionNotice = "Downloading '${song.title}' for offline playback")
+                }
+                is FsxResult.Error -> _uiState.update {
+                    it.copy(playbackError = res.userMessage())
+                }
+                is FsxResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun clearOnlineNotice() {
+        _uiState.update { it.copy(onlineActionNotice = null) }
+    }
+
+    private fun RemoteTrackPlaybackRequest.toCommandBundle(): Bundle = Bundle().apply {
+        putString(FsxPlaybackService.ARG_REMOTE_CANONICAL_ID, canonicalId)
+        putString(FsxPlaybackService.ARG_REMOTE_TITLE, title)
+        putString(FsxPlaybackService.ARG_REMOTE_ARTIST, artist)
+        album?.let { putString(FsxPlaybackService.ARG_REMOTE_ALBUM, it) }
+        artworkUrl?.let { putString(FsxPlaybackService.ARG_REMOTE_ARTWORK, it) }
+        durationMs?.let { putLong(FsxPlaybackService.ARG_REMOTE_DURATION_MS, it) }
+        directStreamUrl?.let { putString(FsxPlaybackService.ARG_REMOTE_STREAM_URL, it) }
+        extractorTargetUrl?.let { putString(FsxPlaybackService.ARG_REMOTE_EXTRACTOR_URL, it) }
+        preferredFormatId?.let { putString(FsxPlaybackService.ARG_REMOTE_FORMAT_ID, it) }
+        mimeType?.let { putString(FsxPlaybackService.ARG_REMOTE_MIME, it) }
+        sourcePlatform?.let { putString(FsxPlaybackService.ARG_REMOTE_PLATFORM, it) }
+        putString(FsxPlaybackService.ARG_REMOTE_PROVIDER, providerName)
+        sourceTrackId?.let { putString(FsxPlaybackService.ARG_REMOTE_TRACK_ID, it) }
+        isrc?.let { putString(FsxPlaybackService.ARG_REMOTE_ISRC, it) }
+    }
+
     fun togglePlayPause() {
         controller?.let { if (it.isPlaying) it.pause() else it.play() }
     }
@@ -426,7 +537,10 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun toggleFavorite(song: Song?) {
-        if (song == null) return
+        if (song == null || song.isRemoteStream || song.id <= 0L) {
+            _uiState.update { it.copy(onlineActionNotice = "Save stream offline first to favorite this track.") }
+            return
+        }
         viewModelScope.launch {
             val newFav = !song.isFavorite
             songRepository.setFavorite(song.id, newFav)
