@@ -21,6 +21,7 @@ import dev.renomerx.fsx.core.database.FsxDatabase
 import dev.renomerx.fsx.core.database.dao.DownloadJobDao
 import dev.renomerx.fsx.core.database.dao.SongDao
 import dev.renomerx.fsx.core.database.entity.DownloadJobEntity
+import dev.renomerx.fsx.core.datastore.DuplicatePolicy
 import dev.renomerx.fsx.core.datastore.FsxPreferences
 import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
 import dev.renomerx.fsx.core.scanner.metadata.AudioMetadataEngine
@@ -68,6 +69,7 @@ interface DownloadRepository {
     suspend fun retryJob(jobId: String): FsxResult<String>
     suspend fun cancelJob(jobId: String)
     suspend fun deleteJob(jobId: String)
+    suspend fun deleteOwnedDownloadFile(jobId: String): FsxResult<Unit>
     suspend fun clearCompleted()
     suspend fun reconcileInterruptedJobs()
     suspend fun importLocalAudioUris(uris: List<Uri>): FsxResult<Int>
@@ -108,7 +110,8 @@ class DownloadManager @Inject constructor(
             )
         }
 
-        if (!request.allowDuplicate) {
+        val dupPolicy = preferences.duplicatePolicy.first()
+        if (!request.allowDuplicate && dupPolicy == DuplicatePolicy.SKIP_EXISTING) {
             val existingByUrl = downloadJobDao.findExistingBySourceUrl(request.downloadUrl)
             if (existingByUrl != null) {
                 val state = DownloadJobState.fromRaw(existingByUrl.status)
@@ -158,6 +161,9 @@ class DownloadManager @Inject constructor(
         val now = System.currentTimeMillis()
         val tempFile = storageManager.createStagedTempFile(jobId)
         val maxSizeMb = request.maxFileSizeMb ?: preferences.maxDownloadSizeMb.first()
+        val convertToMp3 = preferences.convertToMp3Enabled.first() && !preferences.preserveOriginalAudioFormat.first()
+        val targetBitrate = if (convertToMp3) preferences.mp3BitrateKbps.first() else null
+        val procMode = if (convertToMp3) "CONVERT_MP3" else "PRESERVE_ORIGINAL"
 
         downloadJobDao.insert(
             DownloadJobEntity(
@@ -187,6 +193,8 @@ class DownloadManager @Inject constructor(
                 isrc = request.isrc,
                 recordingVersion = request.recordingVersion,
                 correlationId = corrId,
+                processingMode = procMode,
+                targetMp3BitrateKbps = targetBitrate,
             )
         )
 
@@ -311,6 +319,26 @@ class DownloadManager @Inject constructor(
         }
         job?.tempPath?.let { path -> runCatching { File(path).delete() } }
         downloadJobDao.deleteJob(jobId)
+    }
+
+    override suspend fun deleteOwnedDownloadFile(jobId: String): FsxResult<Unit> {
+        val job = downloadJobDao.getJobById(jobId)
+            ?: return FsxResult.Error("Download record not found.", code = ErrorCode.FILE_NOT_FOUND)
+        val uriStr = job.mediaStoreUri
+        if (!uriStr.isNullOrBlank()) {
+            val matchedSong = songDao.findByContentUriSync(uriStr)
+            runCatching {
+                context.contentResolver.delete(Uri.parse(uriStr), null, null)
+            }.onFailure { err ->
+                Timber.w(err, "Could not delete MediaStore file $uriStr")
+            }
+            if (matchedSong != null) {
+                songDao.deleteByIds(listOf(matchedSong.id))
+            }
+        }
+        job.tempPath?.let { path -> runCatching { File(path).delete() } }
+        downloadJobDao.deleteJob(jobId)
+        return FsxResult.Success(Unit)
     }
 
     override suspend fun clearCompleted() {

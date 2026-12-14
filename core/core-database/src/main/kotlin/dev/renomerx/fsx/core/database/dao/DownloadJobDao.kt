@@ -23,9 +23,10 @@ interface DownloadJobDao {
         """
         SELECT * FROM download_jobs
         WHERE status IN (
-            'QUEUED','RESOLVING','RESOLVING_TRACK','RESOLVING_SOURCE',
-            'FETCHING_METADATA','DOWNLOADING','PAUSED','VERIFYING','VERIFYING_AUDIO',
-            'PROCESSING_METADATA','SAVING','IMPORTING'
+            'QUEUED','RESOLVING','IDENTIFYING_TRACK','RESOLVING_TRACK','MATCHING_RECORDING',
+            'RESOLVING_SOURCE','RESOLVING_AUDIO','FETCHING_METADATA','DOWNLOADING','PAUSED',
+            'VERIFYING','VERIFYING_AUDIO','PROCESSING_AUDIO','PROCESSING_METADATA',
+            'EMBEDDING_METADATA','SAVING','SAVING_TO_STORAGE','IMPORTING','SYNCHRONIZING_LIBRARY'
         )
         ORDER BY created_at ASC
         """
@@ -36,9 +37,10 @@ interface DownloadJobDao {
         """
         SELECT * FROM download_jobs
         WHERE status IN (
-            'RESOLVING','RESOLVING_TRACK','RESOLVING_SOURCE',
-            'FETCHING_METADATA','DOWNLOADING','VERIFYING','VERIFYING_AUDIO',
-            'PROCESSING_METADATA','SAVING','IMPORTING'
+            'RESOLVING','IDENTIFYING_TRACK','RESOLVING_TRACK','MATCHING_RECORDING',
+            'RESOLVING_SOURCE','RESOLVING_AUDIO','FETCHING_METADATA','DOWNLOADING',
+            'VERIFYING','VERIFYING_AUDIO','PROCESSING_AUDIO','PROCESSING_METADATA',
+            'EMBEDDING_METADATA','SAVING','SAVING_TO_STORAGE','IMPORTING','SYNCHRONIZING_LIBRARY'
         )
         ORDER BY created_at ASC
         """
@@ -53,9 +55,10 @@ interface DownloadJobDao {
         SELECT * FROM download_jobs
         WHERE source_url = :sourceUrl
           AND status IN (
-            'QUEUED','RESOLVING','RESOLVING_TRACK','RESOLVING_SOURCE',
-            'FETCHING_METADATA','DOWNLOADING','PAUSED','VERIFYING','VERIFYING_AUDIO',
-            'PROCESSING_METADATA','SAVING','IMPORTING','COMPLETED'
+            'QUEUED','RESOLVING','IDENTIFYING_TRACK','RESOLVING_TRACK','MATCHING_RECORDING',
+            'RESOLVING_SOURCE','RESOLVING_AUDIO','FETCHING_METADATA','DOWNLOADING','PAUSED',
+            'VERIFYING','VERIFYING_AUDIO','PROCESSING_AUDIO','PROCESSING_METADATA',
+            'EMBEDDING_METADATA','SAVING','SAVING_TO_STORAGE','IMPORTING','SYNCHRONIZING_LIBRARY','COMPLETED'
           )
         LIMIT 1
         """
@@ -67,9 +70,10 @@ interface DownloadJobDao {
         SELECT * FROM download_jobs
         WHERE provider = :provider AND source_track_id = :sourceTrackId
           AND status IN (
-            'QUEUED','RESOLVING','RESOLVING_TRACK','RESOLVING_SOURCE',
-            'FETCHING_METADATA','DOWNLOADING','PAUSED','VERIFYING','VERIFYING_AUDIO',
-            'PROCESSING_METADATA','SAVING','IMPORTING','COMPLETED'
+            'QUEUED','RESOLVING','IDENTIFYING_TRACK','RESOLVING_TRACK','MATCHING_RECORDING',
+            'RESOLVING_SOURCE','RESOLVING_AUDIO','FETCHING_METADATA','DOWNLOADING','PAUSED',
+            'VERIFYING','VERIFYING_AUDIO','PROCESSING_AUDIO','PROCESSING_METADATA',
+            'EMBEDDING_METADATA','SAVING','SAVING_TO_STORAGE','IMPORTING','SYNCHRONIZING_LIBRARY','COMPLETED'
           )
         LIMIT 1
         """
@@ -209,6 +213,15 @@ interface DownloadJobDao {
         updatedAt: Long = System.currentTimeMillis(),
     )
 
+    @Query("UPDATE download_jobs SET processing_summary = :summary, file_format = :fileFormat, mime_type = :mimeType, updated_at = :updatedAt WHERE id = :id")
+    suspend fun updateProcessingResult(
+        id: String,
+        summary: String?,
+        fileFormat: String?,
+        mimeType: String?,
+        updatedAt: Long = System.currentTimeMillis(),
+    )
+
     @Query("UPDATE download_jobs SET retry_after_ms = :retryAfterMs, updated_at = :updatedAt WHERE id = :id")
     suspend fun updateRetryAfter(
         id: String,
@@ -226,9 +239,10 @@ interface DownloadJobDao {
         """
         SELECT COUNT(*) FROM download_jobs
         WHERE status IN (
-            'QUEUED','RESOLVING','RESOLVING_TRACK','RESOLVING_SOURCE',
-            'FETCHING_METADATA','DOWNLOADING','VERIFYING','VERIFYING_AUDIO',
-            'PROCESSING_METADATA','SAVING','IMPORTING'
+            'QUEUED','RESOLVING','IDENTIFYING_TRACK','RESOLVING_TRACK','MATCHING_RECORDING',
+            'RESOLVING_SOURCE','RESOLVING_AUDIO','FETCHING_METADATA','DOWNLOADING',
+            'VERIFYING','VERIFYING_AUDIO','PROCESSING_AUDIO','PROCESSING_METADATA',
+            'EMBEDDING_METADATA','SAVING','SAVING_TO_STORAGE','IMPORTING','SYNCHRONIZING_LIBRARY'
         )
         """
     )
@@ -238,9 +252,10 @@ interface DownloadJobDao {
         """
         SELECT COUNT(*) FROM download_jobs
         WHERE status IN (
-            'RESOLVING','RESOLVING_TRACK','RESOLVING_SOURCE',
-            'FETCHING_METADATA','DOWNLOADING','VERIFYING','VERIFYING_AUDIO',
-            'PROCESSING_METADATA','SAVING','IMPORTING'
+            'RESOLVING','IDENTIFYING_TRACK','RESOLVING_TRACK','MATCHING_RECORDING',
+            'RESOLVING_SOURCE','RESOLVING_AUDIO','FETCHING_METADATA','DOWNLOADING',
+            'VERIFYING','VERIFYING_AUDIO','PROCESSING_AUDIO','PROCESSING_METADATA',
+            'EMBEDDING_METADATA','SAVING','SAVING_TO_STORAGE','IMPORTING','SYNCHRONIZING_LIBRARY'
         )
         """
     )

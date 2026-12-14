@@ -57,4 +57,7 @@ data class DownloadJobEntity(
     @ColumnInfo(name = "retry_after_ms") val retryAfterMs: Long? = null,
     @ColumnInfo(name = "correlation_id") val correlationId: String? = null,
     @ColumnInfo(name = "publication_checkpoint") val publicationCheckpoint: String? = null,
+    @ColumnInfo(name = "processing_mode") val processingMode: String? = null,
+    @ColumnInfo(name = "target_mp3_bitrate_kbps") val targetMp3BitrateKbps: Int? = null,
+    @ColumnInfo(name = "processing_summary") val processingSummary: String? = null,
 )

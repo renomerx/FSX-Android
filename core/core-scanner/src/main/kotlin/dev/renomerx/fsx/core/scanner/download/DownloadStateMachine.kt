@@ -8,15 +8,17 @@ import dev.renomerx.fsx.core.common.result.ErrorCode
 
 enum class DownloadJobState {
     QUEUED,
-    RESOLVING_TRACK,
-    RESOLVING_SOURCE,
+    IDENTIFYING_TRACK,
     FETCHING_METADATA,
+    MATCHING_RECORDING,
+    RESOLVING_AUDIO,
     DOWNLOADING,
     PAUSED,
     VERIFYING_AUDIO,
-    PROCESSING_METADATA,
-    SAVING,
-    IMPORTING,
+    PROCESSING_AUDIO,
+    EMBEDDING_METADATA,
+    SAVING_TO_STORAGE,
+    SYNCHRONIZING_LIBRARY,
     COMPLETED,
     FAILED,
     CANCELLED;
@@ -29,36 +31,45 @@ enum class DownloadJobState {
     val displayLabel: String
         get() = when (this) {
             QUEUED -> "Queued"
-            RESOLVING_TRACK -> "Resolving track"
-            RESOLVING_SOURCE -> "Resolving audio source"
+            IDENTIFYING_TRACK -> "Identifying track"
             FETCHING_METADATA -> "Fetching metadata"
+            MATCHING_RECORDING -> "Matching recording"
+            RESOLVING_AUDIO -> "Resolving audio"
             DOWNLOADING -> "Downloading"
             PAUSED -> "Paused"
             VERIFYING_AUDIO -> "Verifying audio"
-            PROCESSING_METADATA -> "Embedding metadata"
-            SAVING -> "Saving to Music/FSX"
-            IMPORTING -> "Indexing into library"
+            PROCESSING_AUDIO -> "Processing audio"
+            EMBEDDING_METADATA -> "Embedding metadata"
+            SAVING_TO_STORAGE -> "Saving to Music/FSX"
+            SYNCHRONIZING_LIBRARY -> "Syncing library"
             COMPLETED -> "Completed"
             FAILED -> "Failed"
             CANCELLED -> "Cancelled"
         }
 
     companion object {
-        // Legacy aliases preserved for backward compatibility with existing tests & DB rows
-        val RESOLVING: DownloadJobState get() = RESOLVING_SOURCE
+        // Legacy aliases preserved for compatibility with existing tests and Phase 0/1A DB rows
+        val RESOLVING: DownloadJobState get() = RESOLVING_AUDIO
+        val RESOLVING_TRACK: DownloadJobState get() = IDENTIFYING_TRACK
+        val RESOLVING_SOURCE: DownloadJobState get() = RESOLVING_AUDIO
         val VERIFYING: DownloadJobState get() = VERIFYING_AUDIO
+        val PROCESSING_METADATA: DownloadJobState get() = EMBEDDING_METADATA
+        val SAVING: DownloadJobState get() = SAVING_TO_STORAGE
+        val IMPORTING: DownloadJobState get() = SYNCHRONIZING_LIBRARY
 
         fun fromRaw(raw: String): DownloadJobState = when (raw.uppercase()) {
             "QUEUED" -> QUEUED
-            "RESOLVING_TRACK" -> RESOLVING_TRACK
-            "RESOLVING", "RESOLVING_SOURCE" -> RESOLVING_SOURCE
+            "IDENTIFYING_TRACK", "RESOLVING_TRACK" -> IDENTIFYING_TRACK
             "FETCHING_METADATA" -> FETCHING_METADATA
+            "MATCHING_RECORDING" -> MATCHING_RECORDING
+            "RESOLVING", "RESOLVING_SOURCE", "RESOLVING_AUDIO" -> RESOLVING_AUDIO
             "DOWNLOADING" -> DOWNLOADING
             "PAUSED" -> PAUSED
             "VERIFYING", "VERIFYING_AUDIO" -> VERIFYING_AUDIO
-            "PROCESSING", "PROCESSING_METADATA" -> PROCESSING_METADATA
-            "SAVING" -> SAVING
-            "IMPORTING" -> IMPORTING
+            "PROCESSING_AUDIO" -> PROCESSING_AUDIO
+            "PROCESSING", "PROCESSING_METADATA", "EMBEDDING_METADATA" -> EMBEDDING_METADATA
+            "SAVING", "SAVING_TO_STORAGE" -> SAVING_TO_STORAGE
+            "IMPORTING", "SYNCHRONIZING_LIBRARY" -> SYNCHRONIZING_LIBRARY
             "COMPLETED", "DONE" -> COMPLETED
             "FAILED" -> FAILED
             "CANCELLED" -> CANCELLED
@@ -84,33 +95,45 @@ object DownloadStateMachine {
         if (from == to) return true
         return when (from) {
             DownloadJobState.QUEUED -> to in setOf(
-                DownloadJobState.RESOLVING_TRACK,
-                DownloadJobState.RESOLVING_SOURCE,
+                DownloadJobState.IDENTIFYING_TRACK,
                 DownloadJobState.FETCHING_METADATA,
+                DownloadJobState.MATCHING_RECORDING,
+                DownloadJobState.RESOLVING_AUDIO,
                 DownloadJobState.DOWNLOADING,
                 DownloadJobState.PAUSED,
                 DownloadJobState.CANCELLED,
                 DownloadJobState.FAILED,
             )
-            DownloadJobState.RESOLVING_TRACK -> to in setOf(
-                DownloadJobState.RESOLVING_SOURCE,
+            DownloadJobState.IDENTIFYING_TRACK -> to in setOf(
                 DownloadJobState.FETCHING_METADATA,
-                DownloadJobState.QUEUED,
-                DownloadJobState.FAILED,
-                DownloadJobState.CANCELLED,
-            )
-            DownloadJobState.RESOLVING_SOURCE -> to in setOf(
-                DownloadJobState.FETCHING_METADATA,
-                DownloadJobState.DOWNLOADING,
-                DownloadJobState.VERIFYING_AUDIO,
+                DownloadJobState.MATCHING_RECORDING,
+                DownloadJobState.RESOLVING_AUDIO,
                 DownloadJobState.QUEUED,
                 DownloadJobState.FAILED,
                 DownloadJobState.CANCELLED,
             )
             DownloadJobState.FETCHING_METADATA -> to in setOf(
+                DownloadJobState.MATCHING_RECORDING,
+                DownloadJobState.RESOLVING_AUDIO,
                 DownloadJobState.DOWNLOADING,
                 DownloadJobState.VERIFYING_AUDIO,
-                DownloadJobState.PROCESSING_METADATA,
+                DownloadJobState.PROCESSING_AUDIO,
+                DownloadJobState.EMBEDDING_METADATA,
+                DownloadJobState.QUEUED,
+                DownloadJobState.FAILED,
+                DownloadJobState.CANCELLED,
+            )
+            DownloadJobState.MATCHING_RECORDING -> to in setOf(
+                DownloadJobState.RESOLVING_AUDIO,
+                DownloadJobState.DOWNLOADING,
+                DownloadJobState.QUEUED,
+                DownloadJobState.FAILED,
+                DownloadJobState.CANCELLED,
+            )
+            DownloadJobState.RESOLVING_AUDIO -> to in setOf(
+                DownloadJobState.FETCHING_METADATA,
+                DownloadJobState.DOWNLOADING,
+                DownloadJobState.VERIFYING_AUDIO,
                 DownloadJobState.QUEUED,
                 DownloadJobState.FAILED,
                 DownloadJobState.CANCELLED,
@@ -124,31 +147,39 @@ object DownloadStateMachine {
             )
             DownloadJobState.PAUSED -> to in setOf(
                 DownloadJobState.QUEUED,
-                DownloadJobState.RESOLVING_SOURCE,
+                DownloadJobState.RESOLVING_AUDIO,
                 DownloadJobState.DOWNLOADING,
                 DownloadJobState.CANCELLED,
                 DownloadJobState.FAILED,
             )
             DownloadJobState.VERIFYING_AUDIO -> to in setOf(
-                DownloadJobState.PROCESSING_METADATA,
-                DownloadJobState.SAVING,
-                DownloadJobState.IMPORTING,
+                DownloadJobState.PROCESSING_AUDIO,
+                DownloadJobState.EMBEDDING_METADATA,
+                DownloadJobState.SAVING_TO_STORAGE,
+                DownloadJobState.SYNCHRONIZING_LIBRARY,
                 DownloadJobState.FAILED,
                 DownloadJobState.CANCELLED,
             )
-            DownloadJobState.PROCESSING_METADATA -> to in setOf(
-                DownloadJobState.SAVING,
-                DownloadJobState.IMPORTING,
+            DownloadJobState.PROCESSING_AUDIO -> to in setOf(
+                DownloadJobState.EMBEDDING_METADATA,
+                DownloadJobState.SAVING_TO_STORAGE,
+                DownloadJobState.SYNCHRONIZING_LIBRARY,
                 DownloadJobState.FAILED,
                 DownloadJobState.CANCELLED,
             )
-            DownloadJobState.SAVING -> to in setOf(
-                DownloadJobState.IMPORTING,
+            DownloadJobState.EMBEDDING_METADATA -> to in setOf(
+                DownloadJobState.SAVING_TO_STORAGE,
+                DownloadJobState.SYNCHRONIZING_LIBRARY,
+                DownloadJobState.FAILED,
+                DownloadJobState.CANCELLED,
+            )
+            DownloadJobState.SAVING_TO_STORAGE -> to in setOf(
+                DownloadJobState.SYNCHRONIZING_LIBRARY,
                 DownloadJobState.COMPLETED,
                 DownloadJobState.FAILED,
                 DownloadJobState.CANCELLED,
             )
-            DownloadJobState.IMPORTING -> to in setOf(
+            DownloadJobState.SYNCHRONIZING_LIBRARY -> to in setOf(
                 DownloadJobState.COMPLETED,
                 DownloadJobState.FAILED,
                 DownloadJobState.CANCELLED,
@@ -208,7 +239,6 @@ object DownloadStateMachine {
         if (previousEtag != currentEtag) return false
 
         if (!contentRangeHeader.isNullOrBlank()) {
-            // Must confirm server actually starts at existingTempBytes: "bytes <offset>-<end>/<total>"
             val match = Regex("^bytes\\s+(\\d+)-", RegexOption.IGNORE_CASE).find(contentRangeHeader.trim())
             val startOffset = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: return false
             if (startOffset != existingTempBytes) return false

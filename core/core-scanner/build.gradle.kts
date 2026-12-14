@@ -30,6 +30,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.timber)
     implementation(libs.bundles.room)
+    implementation(libs.jump3r)
 
     testImplementation(libs.bundles.testing)
 }
