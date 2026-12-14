@@ -35,7 +35,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +72,11 @@ fun SearchScreen(
     val viewModel: SearchViewModel = hiltViewModel()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
+    // Authoritative synchronous local editing state — never overwritten by async results
+    var fieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -73,32 +84,38 @@ fun SearchScreen(
             .statusBarsPadding(),
     ) {
         FsxSearchBar(
-            query         = uiState.query,
-            onQueryChange = viewModel::onQueryChange,
-            onSearch      = {
-                viewModel.onSearch(it)
-                if (uiState.isRemoteLink) onSearchOnline(it)
+            fieldValue    = fieldValue,
+            onValueChange = { next ->
+                fieldValue = next
+                viewModel.onQueryChange(next.text)
             },
-            onClear       = viewModel::clearQuery,
+            onSearch      = {
+                viewModel.onSearch(fieldValue.text)
+                if (uiState.isRemoteLink) onSearchOnline(fieldValue.text)
+            },
+            onClear       = {
+                fieldValue = TextFieldValue("")
+                viewModel.clearQuery()
+            },
         )
 
-        AnimatedVisibility(visible = uiState.query.isNotBlank()) {
+        AnimatedVisibility(visible = fieldValue.text.isNotBlank()) {
             SearchFilterRow(
                 activeFilter = uiState.activeFilter,
                 onFilter     = viewModel::setFilter,
             )
         }
 
-        if (uiState.query.isNotBlank()) {
+        if (fieldValue.text.isNotBlank()) {
             TextButton(
-                onClick = { onSearchOnline(uiState.query) },
+                onClick = { onSearchOnline(fieldValue.text) },
                 modifier = Modifier.padding(horizontal = 12.dp),
             ) {
                 Text(
                     text = if (uiState.isRemoteLink) {
                         "Resolve link in Discover & Acquire →"
                     } else {
-                        "Search \"${uiState.query}\" online in Discover →"
+                        "Search \"${fieldValue.text.trim()}\" online in Discover →"
                     },
                     color = FsxColors.EmeraldAccent,
                     fontSize = 13.sp,
@@ -106,10 +123,13 @@ fun SearchScreen(
             }
         }
 
-        if (uiState.query.isBlank()) {
+        if (fieldValue.text.isBlank()) {
             RecentSearches(
                 recent   = uiState.recentSearches,
-                onSelect = viewModel::onQueryChange,
+                onSelect = { selected ->
+                    fieldValue = TextFieldValue(selected, TextRange(selected.length))
+                    viewModel.onQueryChange(selected)
+                },
                 onClear  = viewModel::clearRecentSearches,
             )
         } else {
@@ -118,7 +138,7 @@ fun SearchScreen(
                 onPlaySongs    = onPlaySongs,
                 onAlbumClick   = onAlbumClick,
                 onArtistClick  = onArtistClick,
-                onSearchOnline = { onSearchOnline(uiState.query) },
+                onSearchOnline = { onSearchOnline(fieldValue.text) },
             )
         }
     }
@@ -126,9 +146,9 @@ fun SearchScreen(
 
 @Composable
 private fun FsxSearchBar(
-    query        : String,
-    onQueryChange: (String) -> Unit,
-    onSearch     : (String) -> Unit,
+    fieldValue   : TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    onSearch     : () -> Unit,
     onClear      : () -> Unit,
 ) {
     Row(
@@ -136,16 +156,16 @@ private fun FsxSearchBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TextField(
-            value         = query,
-            onValueChange = onQueryChange,
+            value         = fieldValue,
+            onValueChange = onValueChange,
             modifier      = Modifier.weight(1f).clip(RoundedCornerShape(14.dp)),
             placeholder   = { Text("Search songs, artists, albums...", color = FsxColors.TextTertiary, fontSize = 14.sp) },
             leadingIcon   = { Icon(Icons.Filled.Search, null, tint = FsxColors.ControlInactive) },
-            trailingIcon  = if (query.isNotBlank()) {
+            trailingIcon  = if (fieldValue.text.isNotEmpty()) {
                 { IconButton(onClick = onClear) { Icon(Icons.Filled.Clear, null, tint = FsxColors.ControlInactive) } }
             } else null,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { onSearch(query) }),
+            keyboardActions = KeyboardActions(onSearch = { onSearch() }),
             singleLine    = true,
             colors        = TextFieldDefaults.colors(
                 focusedContainerColor   = FsxColors.ElevatedSurface,

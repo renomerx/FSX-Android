@@ -58,6 +58,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -68,6 +70,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,8 +78,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -120,13 +125,12 @@ fun DiscoveryScreen(
 
     LaunchedEffect(initialQuery) {
         if (!initialQuery.isNullOrBlank()) {
-            viewModel.onQueryChange(initialQuery, autoDebounce = false)
-            viewModel.searchRemote(initialQuery, null)
+            viewModel.applyExternalQuery(initialQuery)
             onConsumeInitial()
         }
     }
 
-    val activeJobs = jobs.filter { it.status.isActive }
+    val activeJobs = remember(jobs) { jobs.filter { it.status.isActive } }
 
     Column(
         modifier = modifier
@@ -149,7 +153,7 @@ fun DiscoveryScreen(
                     color = Color.White,
                 )
                 Text(
-                    "Search titles, Spotify links, Archive.org & Jamendo",
+                    "FSX Smart Download • Titles, Spotify links & open audio",
                     style = MaterialTheme.typography.bodySmall,
                     color = FsxColors.TextTertiary,
                     maxLines = 1,
@@ -173,7 +177,7 @@ fun DiscoveryScreen(
                     }
                 }
                 IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Filled.Settings, "Provider Settings", tint = FsxColors.ControlInactive)
+                    Icon(Icons.Filled.Settings, "Download Settings", tint = FsxColors.ControlInactive)
                 }
             }
         }
@@ -217,72 +221,16 @@ fun DiscoveryScreen(
             }
         }
 
-        // Search bar
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TextField(
-                value = uiState.query,
-                onValueChange = { viewModel.onQueryChange(it) },
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(12.dp)),
-                placeholder = {
-                    Text(
-                        "Song title, artist, Spotify URL, or HTTPS audio...",
-                        color = FsxColors.TextTertiary,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                leadingIcon = { Icon(Icons.Filled.Search, null, tint = FsxColors.ControlInactive) },
-                trailingIcon = if (uiState.query.isNotBlank()) {
-                    {
-                        IconButton(onClick = { viewModel.onQueryChange("") }) {
-                            Icon(Icons.Filled.Clear, "Clear search", tint = FsxColors.ControlInactive)
-                        }
-                    }
-                } else null,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { viewModel.searchRemote(uiState.query, uiState.activeProvider) }),
-                singleLine = true,
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = FsxColors.ElevatedSurface,
-                    unfocusedContainerColor = FsxColors.ElevatedSurface,
-                    focusedTextColor = FsxColors.TextPrimary,
-                    unfocusedTextColor = FsxColors.TextPrimary,
-                    cursorColor = FsxColors.EmeraldAccent,
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                ),
-            )
-            Button(
-                onClick = { viewModel.searchRemote(uiState.query, uiState.activeProvider) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = FsxColors.EmeraldAccent,
-                    contentColor = FsxColors.Black,
-                ),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-            ) {
-                if (uiState.isSearching) {
-                    CircularProgressIndicator(
-                        color = FsxColors.Black,
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                    )
-                } else {
-                    Text("Go", fontWeight = FontWeight.Bold)
-                }
-            }
-        }
+        // Isolated search bar with synchronous TextFieldValue state (zero keystroke interference)
+        DiscoverySearchInputBar(
+            programEvent = uiState.programTextEvent,
+            isSearching = uiState.isSearching,
+            onRawChange = viewModel::onRawQueryChange,
+            onExplicitSearch = { raw -> viewModel.submitExplicitSearch(raw, uiState.activeProvider) },
+            onClear = viewModel::clearSearchInput,
+        )
 
-        // Provider filter chips
+        // Acquisition mode / source filter chips (no SpotiDown, no standalone iTunes download chip)
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -290,10 +238,8 @@ fun DiscoveryScreen(
             item {
                 FilterChip(
                     selected = uiState.activeProvider == null,
-                    onClick = {
-                        if (uiState.query.isNotBlank()) viewModel.searchRemote(uiState.query, null)
-                    },
-                    label = { Text("All") },
+                    onClick = { viewModel.selectProviderFilter(null) },
+                    label = { Text("FSX Smart") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = FsxColors.EmeraldAccent,
                         selectedLabelColor = FsxColors.Black,
@@ -306,17 +252,13 @@ fun DiscoveryScreen(
                 listOf(
                     ProviderType.ARCHIVE_ORG to "Archive.org",
                     ProviderType.JAMENDO to "Jamendo",
-                    ProviderType.ITUNES to "iTunes",
-                    ProviderType.SPOTIFY to "Spotify",
-                    ProviderType.SPOTIDOWN to "SpotiDown",
+                    ProviderType.DIRECT_URL to "Direct HTTPS",
                 ),
                 key = { it.first.name },
             ) { (provider, label) ->
                 FilterChip(
                     selected = uiState.activeProvider == provider,
-                    onClick = {
-                        if (uiState.query.isNotBlank()) viewModel.searchRemote(uiState.query, provider)
-                    },
+                    onClick = { viewModel.selectProviderFilter(provider) },
                     label = { Text(label) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = FsxColors.EmeraldAccent,
@@ -328,117 +270,21 @@ fun DiscoveryScreen(
             }
         }
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 128.dp),
-        ) {
-            if (activeJobs.isNotEmpty()) {
-                item {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SectionHeader("Active Downloads (${activeJobs.size})")
-                        TextButton(onClick = onOpenDownloads) {
-                            Text("Manage All", color = FsxColors.EmeraldAccent, fontSize = 12.sp)
-                        }
-                    }
-                }
-                items(activeJobs.take(3), key = { it.id }) { job ->
-                    Box(Modifier.padding(horizontal = 16.dp, vertical = 3.dp)) {
-                        ManagedDownloadCard(
-                            job = job,
-                            onPause = { viewModel.pauseJob(job.id) },
-                            onResume = { viewModel.resumeJob(job.id) },
-                            onCancel = { viewModel.cancelJob(job.id) },
-                            onRetry = { viewModel.retryJob(job.id) },
-                            onDelete = { viewModel.deleteJob(job.id) },
-                            onPlayNow = {},
-                            onPlayNext = {},
-                            onAddToQueue = {},
-                            onAddToPlaylist = {},
-                        )
-                    }
-                }
-            }
-
-            if (uiState.remoteResults.isNotEmpty()) {
-                item { SectionHeader("Results (${uiState.remoteResults.size})") }
-                items(uiState.remoteResults, key = { "${it.provider}:${it.id}" }) { track ->
-                    val matchingJob = jobs.firstOrNull {
-                        it.provider == track.provider.name && it.sourceTrackId == track.id
-                    }
-                    RemoteTrackRow(
-                        track = track,
-                        matchingJob = matchingJob,
-                        onClick = { viewModel.openTrackDetails(track) },
-                        onDownload = { viewModel.downloadTrack(track) },
-                        onOpen = { viewModel.openTrackDetails(track) },
-                    )
-                }
-            }
-
-            if (uiState.uncertainResults.isNotEmpty()) {
-                item {
-                    SectionHeader("Possible Matches — Verify Version (${uiState.uncertainResults.size})")
-                }
-                items(
-                    uiState.uncertainResults,
-                    key = { "uncertain:${it.candidate.provider}:${it.candidate.id}" },
-                ) { match ->
-                    val matchingJob = jobs.firstOrNull {
-                        it.provider == match.candidate.provider.name && it.sourceTrackId == match.candidate.id
-                    }
-                    RemoteTrackRow(
-                        track = match.candidate,
-                        matchingJob = matchingJob,
-                        uncertainReason = match.reasons.firstOrNull(),
-                        onClick = { viewModel.openTrackDetails(match.candidate) },
-                        onDownload = { viewModel.openTrackDetails(match.candidate) },
-                        onOpen = { viewModel.openTrackDetails(match.candidate) },
-                    )
-                }
-            }
-
-            if (!uiState.isSearching && uiState.remoteResults.isEmpty() && uiState.uncertainResults.isEmpty() && activeJobs.isEmpty()) {
-                item {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 48.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(Icons.Filled.Search, null, tint = FsxColors.ControlDimmed, modifier = Modifier.size(64.dp))
-                            Text(
-                                if (uiState.hasSearched) "No matching tracks" else "Discover & Acquire Music",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = FsxColors.TextSecondary,
-                                modifier = Modifier.padding(top = 12.dp),
-                            )
-                            Text(
-                                "Search any song title (English, Hindi, Punjabi, Urdu, Bengali...), paste a Spotify track link, import a direct HTTPS audio URL, or pick local audio files.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = FsxColors.TextTertiary,
-                                modifier = Modifier.padding(top = 6.dp),
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                OutlinedButton(onClick = onOpenSettings) {
-                                    Text("Providers", color = Color.White, fontSize = 12.sp)
-                                }
-                                OutlinedButton(onClick = onOpenDownloads) {
-                                    Text("Downloads", color = FsxColors.EmeraldAccent, fontSize = 12.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        DiscoveryResultsList(
+            uiState = uiState,
+            jobs = jobs,
+            activeJobs = activeJobs,
+            onPlaySong = onPlaySong,
+            onOpenDownloads = onOpenDownloads,
+            onOpenSettings = onOpenSettings,
+            onOpenTrackDetails = viewModel::openTrackDetails,
+            onDownloadTrack = { viewModel.downloadTrack(it) },
+            onPauseJob = viewModel::pauseJob,
+            onResumeJob = viewModel::resumeJob,
+            onCancelJob = viewModel::cancelJob,
+            onRetryJob = viewModel::retryJob,
+            onDeleteJob = viewModel::deleteJob,
+        )
     }
 
     // Track Details & Download Initiation Bottom Sheet
@@ -454,6 +300,7 @@ fun DiscoveryScreen(
                 onSelectFormat = viewModel::selectFormatOption,
                 onDownload = { viewModel.downloadTrack(details.track, details.selectedFormat) },
                 onDownloadAlternative = { altTrack -> viewModel.downloadTrack(altTrack) },
+                onAttachAuthorizedUrl = { url -> viewModel.attachAuthorizedUrlToRecording(details.track, url) },
                 onPlayExisting = { song ->
                     viewModel.closeTrackDetails()
                     onPlaySong(song)
@@ -480,6 +327,248 @@ fun DiscoveryScreen(
                 viewModel.importDirectUrl(url)
             },
         )
+    }
+}
+
+@Composable
+private fun DiscoverySearchInputBar(
+    programEvent: ProgrammaticTextEvent?,
+    isSearching: Boolean,
+    onRawChange: (String) -> Unit,
+    onExplicitSearch: (String) -> Unit,
+    onClear: () -> Unit,
+) {
+    // Authoritative synchronous local editable text state — preserves spaces, cursor & IME composition verbatim
+    var fieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
+
+    LaunchedEffect(programEvent?.token) {
+        if (programEvent != null) {
+            fieldValue = TextFieldValue(programEvent.text, TextRange(programEvent.text.length))
+        }
+    }
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        TextField(
+            value = fieldValue,
+            onValueChange = { next ->
+                fieldValue = next
+                onRawChange(next.text)
+            },
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(12.dp)),
+            placeholder = {
+                Text(
+                    "Song title, artist, Spotify link, or HTTPS audio...",
+                    color = FsxColors.TextTertiary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            leadingIcon = { Icon(Icons.Filled.Search, null, tint = FsxColors.ControlInactive) },
+            trailingIcon = if (fieldValue.text.isNotEmpty()) {
+                {
+                    IconButton(
+                        onClick = {
+                            fieldValue = TextFieldValue("")
+                            onClear()
+                        },
+                    ) {
+                        Icon(Icons.Filled.Clear, "Clear search", tint = FsxColors.ControlInactive)
+                    }
+                }
+            } else null,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { onExplicitSearch(fieldValue.text) }),
+            singleLine = true,
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = FsxColors.ElevatedSurface,
+                unfocusedContainerColor = FsxColors.ElevatedSurface,
+                focusedTextColor = FsxColors.TextPrimary,
+                unfocusedTextColor = FsxColors.TextPrimary,
+                cursorColor = FsxColors.EmeraldAccent,
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent,
+            ),
+        )
+        Button(
+            onClick = { onExplicitSearch(fieldValue.text) },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = FsxColors.EmeraldAccent,
+                contentColor = FsxColors.Black,
+            ),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+        ) {
+            if (isSearching) {
+                CircularProgressIndicator(
+                    color = FsxColors.Black,
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                Text("Go", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoveryResultsList(
+    uiState: DiscoveryUiState,
+    jobs: List<DownloadJob>,
+    activeJobs: List<DownloadJob>,
+    onPlaySong: (Song) -> Unit,
+    onOpenDownloads: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenTrackDetails: (RemoteTrack) -> Unit,
+    onDownloadTrack: (RemoteTrack) -> Unit,
+    onPauseJob: (String) -> Unit,
+    onResumeJob: (String) -> Unit,
+    onCancelJob: (String) -> Unit,
+    onRetryJob: (String) -> Unit,
+    onDeleteJob: (String) -> Unit,
+) {
+    val jobsByTrack = remember(jobs) {
+        jobs.associateBy { "${it.provider}:${it.sourceTrackId}" }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 128.dp),
+    ) {
+        if (activeJobs.isNotEmpty()) {
+            item(key = "active_dl_header") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SectionHeader("Active Downloads (${activeJobs.size})")
+                    TextButton(onClick = onOpenDownloads) {
+                        Text("Manage All", color = FsxColors.EmeraldAccent, fontSize = 12.sp)
+                    }
+                }
+            }
+            items(activeJobs.take(3), key = { "active_job:${it.id}" }) { job ->
+                Box(Modifier.padding(horizontal = 16.dp, vertical = 3.dp)) {
+                    ManagedDownloadCard(
+                        job = job,
+                        onPause = { onPauseJob(job.id) },
+                        onResume = { onResumeJob(job.id) },
+                        onCancel = { onCancelJob(job.id) },
+                        onRetry = { onRetryJob(job.id) },
+                        onDelete = { onDeleteJob(job.id) },
+                        onPlayNow = {},
+                        onPlayNext = {},
+                        onAddToQueue = {},
+                        onAddToPlaylist = {},
+                    )
+                }
+            }
+        }
+
+        if (uiState.localMatches.isNotEmpty()) {
+            item(key = "local_matches_hdr") {
+                SectionHeader("Already In Library (${uiState.localMatches.size})")
+            }
+            items(uiState.localMatches, key = { "local:${it.id}" }) { song ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onPlaySong(song) }
+                        .padding(horizontal = 16.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Filled.PlayArrow, null, tint = FsxColors.EmeraldAccent, modifier = Modifier.size(20.dp))
+                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                        Text(song.title, color = Color.White, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${song.artist} • Offline ready", color = FsxColors.EmeraldAccent, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        if (uiState.remoteResults.isNotEmpty()) {
+            item(key = "remote_hdr") { SectionHeader("Results (${uiState.remoteResults.size})") }
+            items(uiState.remoteResults, key = { "${it.provider}:${it.id}" }) { track ->
+                val matchingJob = jobsByTrack["${track.provider.name}:${track.id}"]
+                RemoteTrackRow(
+                    track = track,
+                    matchingJob = matchingJob,
+                    onClick = { onOpenTrackDetails(track) },
+                    onDownload = { onDownloadTrack(track) },
+                    onOpen = { onOpenTrackDetails(track) },
+                )
+            }
+        }
+
+        if (uiState.uncertainResults.isNotEmpty()) {
+            item(key = "uncertain_hdr") {
+                SectionHeader("Possible Matches — Verify Version (${uiState.uncertainResults.size})")
+            }
+            items(
+                uiState.uncertainResults,
+                key = { "uncertain:${it.candidate.provider}:${it.candidate.id}" },
+            ) { match ->
+                val matchingJob = jobsByTrack["${match.candidate.provider.name}:${match.candidate.id}"]
+                RemoteTrackRow(
+                    track = match.candidate,
+                    matchingJob = matchingJob,
+                    uncertainReason = match.reasons.firstOrNull(),
+                    onClick = { onOpenTrackDetails(match.candidate) },
+                    onDownload = { onOpenTrackDetails(match.candidate) },
+                    onOpen = { onOpenTrackDetails(match.candidate) },
+                )
+            }
+        }
+
+        if (!uiState.isSearching && uiState.remoteResults.isEmpty() && uiState.uncertainResults.isEmpty() && activeJobs.isEmpty()) {
+            item(key = "empty_discover") {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 48.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Filled.Search, null, tint = FsxColors.ControlDimmed, modifier = Modifier.size(64.dp))
+                        Text(
+                            if (uiState.hasSearched) "No matching tracks" else "FSX Precision Music Engine",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = FsxColors.TextSecondary,
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
+                        Text(
+                            "Search any song title (English, Hindi, Punjabi, Urdu, Bengali...), paste a Spotify track link, import a direct HTTPS audio URL, or pick local audio files.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FsxColors.TextTertiary,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(onClick = onOpenSettings) {
+                                Text("Settings", color = Color.White, fontSize = 12.sp)
+                            }
+                            OutlinedButton(onClick = onOpenDownloads) {
+                                Text("Downloads", color = FsxColors.EmeraldAccent, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -539,7 +628,7 @@ private fun RemoteTrackRow(
             )
             Text(
                 buildString {
-                    append(track.artist)
+                    if (track.artist.isNotBlank()) append(track.artist) else append("Unknown Artist")
                     if (!track.album.isNullOrBlank()) append(" • ${track.album}")
                     track.duration?.takeIf { it > 0L }?.let { append(" • ${it.formatDuration()}") }
                 },
@@ -555,18 +644,19 @@ private fun RemoteTrackRow(
                 ProviderBadge(track.provider)
                 if (track.canDownload) {
                     CapabilityBadge(
-                        track.fileFormat?.uppercase() ?: "DL",
+                        track.fileFormat?.uppercase() ?: "AUDIO",
                         FsxColors.EmeraldAccent,
                     )
-                } else if (track.isPreviewOnly) {
-                    CapabilityBadge("METADATA + 30S", FsxColors.Warning)
                 } else {
-                    CapabilityBadge("METADATA", FsxColors.TextTertiary)
+                    CapabilityBadge("CATALOG", FsxColors.TextTertiary)
                 }
                 if (track.recordingVersion != null && track.recordingVersion != "Original") {
                     CapabilityBadge(track.recordingVersion!!.uppercase(), Color(0xFF90CAF9))
                 }
-                if (track.matchConfidence == MatchConfidence.EXACT_ISRC || track.matchConfidence == MatchConfidence.HIGH) {
+                if (track.matchConfidence == MatchConfidence.EXACT_ISRC ||
+                    track.matchConfidence == MatchConfidence.EXACT_ID ||
+                    track.matchConfidence == MatchConfidence.HIGH
+                ) {
                     CapabilityBadge("VERIFIED", FsxColors.Success)
                 }
                 if (matchingJob != null) {
@@ -596,7 +686,7 @@ private fun RemoteTrackRow(
             }
         } else {
             IconButton(onClick = onOpen, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Filled.Info, "Details & Sources", tint = FsxColors.ControlInactive, modifier = Modifier.size(20.dp))
+                Icon(Icons.Filled.Info, "Details & Audio Sources", tint = FsxColors.ControlInactive, modifier = Modifier.size(20.dp))
             }
         }
     }
@@ -609,6 +699,7 @@ private fun TrackDetailsSheetContent(
     onSelectFormat: (AudioFormatOption) -> Unit,
     onDownload: () -> Unit,
     onDownloadAlternative: (RemoteTrack) -> Unit,
+    onAttachAuthorizedUrl: (String) -> Unit,
     onPlayExisting: (Song) -> Unit,
     onFindAlternatives: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -616,6 +707,8 @@ private fun TrackDetailsSheetContent(
     onOpenDownloads: () -> Unit,
 ) {
     val track = details.track
+    var customAudioUrl by remember { mutableStateOf("") }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -643,7 +736,9 @@ private fun TrackDetailsSheetContent(
                     .padding(start = 14.dp),
             ) {
                 Text(track.title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = Color.White)
-                Text(track.artist, style = MaterialTheme.typography.bodyMedium, color = FsxColors.TextSecondary)
+                if (track.artist.isNotBlank()) {
+                    Text(track.artist, style = MaterialTheme.typography.bodyMedium, color = FsxColors.TextSecondary)
+                }
                 val sub = listOfNotNull(
                     track.album,
                     track.year?.toString(),
@@ -660,14 +755,15 @@ private fun TrackDetailsSheetContent(
 
         Spacer(Modifier.height(12.dp))
 
-        // Format selector ONLY when actually offered by provider
+        // Format selector ONLY when actually offered by audio source
         if (track.canDownload && track.availableFormats.isNotEmpty()) {
-            Text("Available Formats", style = MaterialTheme.typography.labelLarge, color = Color.White)
+            Text("Available Source Formats", style = MaterialTheme.typography.labelLarge, color = Color.White)
             Spacer(Modifier.height(6.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 track.availableFormats.forEach { option ->
                     val label = buildString {
                         append(option.format.uppercase())
+                        option.bitrateKbps?.let { append(" • ${it}kbps") }
                         option.fileSizeBytes?.let { append(" (${it.formatFileSize()})") }
                     }
                     FilterChip(
@@ -686,7 +782,6 @@ private fun TrackDetailsSheetContent(
             Spacer(Modifier.height(10.dp))
         }
 
-        // Local existing song or active job banner
         details.localExistingSong?.let { existing ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = FsxColors.ElevatedSurface),
@@ -766,18 +861,44 @@ private fun TrackDetailsSheetContent(
                 Spacer(Modifier.height(10.dp))
             }
 
+            // Direct authorized audio URL attachment for this verified recording
+            OutlinedTextField(
+                value = customAudioUrl,
+                onValueChange = { customAudioUrl = it },
+                label = { Text("Attach Authorized HTTPS Audio URL", fontSize = 12.sp) },
+                placeholder = { Text("https://.../track.flac or .mp3", fontSize = 12.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = FsxColors.EmeraldAccent,
+                    unfocusedBorderColor = FsxColors.ControlDimmed,
+                ),
+            )
+            Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { onAttachAuthorizedUrl(customAudioUrl) },
+                    enabled = customAudioUrl.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FsxColors.EmeraldAccent,
+                        contentColor = FsxColors.Black,
+                    ),
+                ) {
+                    Text("Download URL", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
                 OutlinedButton(
                     onClick = onFindAlternatives,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Select Another Provider", color = Color.White, fontSize = 12.sp, maxLines = 1)
+                    Text("Open Sources", color = Color.White, fontSize = 12.sp, maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = onOpenSettings,
-                    modifier = Modifier.weight(1f),
                 ) {
-                    Text("Provider Settings", color = FsxColors.EmeraldAccent, fontSize = 12.sp, maxLines = 1)
+                    Icon(Icons.Filled.Settings, "Settings", tint = FsxColors.EmeraldAccent, modifier = Modifier.size(16.dp))
                 }
             }
 
@@ -842,14 +963,13 @@ private fun TrackDetailsSheetContent(
 @Composable
 private fun ProviderBadge(provider: ProviderType) {
     val (label, color) = when (provider) {
-        ProviderType.ARCHIVE_ORG -> "Archive.org" to FsxColors.EmeraldAccent
-        ProviderType.JAMENDO     -> "Jamendo" to FsxColors.EmeraldBright
-        ProviderType.SPOTIFY     -> "Spotify" to Color(0xFF1DB954)
-        ProviderType.ITUNES      -> "iTunes" to Color(0xFF64B5F6)
-        ProviderType.SPOTIDOWN   -> "SpotiDown" to FsxColors.Warning
-        ProviderType.DIRECT_URL  -> "Direct HTTPS" to Color(0xFFBA68C8)
-        ProviderType.SOUNDCLOUD  -> "SC" to Color(0xFFFF7700)
-        else                     -> provider.name to FsxColors.TextTertiary
+        ProviderType.ARCHIVE_ORG    -> "Archive.org" to FsxColors.EmeraldAccent
+        ProviderType.JAMENDO        -> "Jamendo" to FsxColors.EmeraldBright
+        ProviderType.SPOTIFY        -> "Spotify" to Color(0xFF1DB954)
+        ProviderType.ITUNES_CATALOG -> "FSX Catalog" to Color(0xFF64B5F6)
+        ProviderType.FSX_PRECISION  -> "FSX Precision" to FsxColors.EmeraldAccent
+        ProviderType.DIRECT_URL     -> "Direct HTTPS" to Color(0xFFBA68C8)
+        else                        -> provider.name to FsxColors.TextTertiary
     }
     Text(
         label,

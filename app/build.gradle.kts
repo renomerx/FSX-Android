@@ -77,7 +77,7 @@ dependencies {
     implementation(project(":provider:provider-spotify-meta"))
     implementation(project(":provider:provider-itunes"))
     implementation(project(":provider:provider-archive"))
-    implementation(project(":provider:provider-spotidown"))
+    implementation(project(":provider:provider-direct"))
 
     implementation(libs.core.ktx)
     implementation(libs.appcompat)

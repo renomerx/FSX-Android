@@ -4,7 +4,9 @@
  */
 package dev.renomerx.fsx.feature.importfeature
 
+import android.content.Intent
 import android.net.Uri
+import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -93,9 +95,11 @@ fun DownloadsScreen(
     val jobs by viewModel.jobs.collectAsStateWithLifecycle()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
     var showDirectUrlDialog by remember { mutableStateOf(false) }
     var playlistTargetSong by remember { mutableStateOf<Song?>(null) }
+    var deleteFileConfirmJob by remember { mutableStateOf<DownloadJob?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -312,6 +316,19 @@ fun DownloadsScreen(
                             onAddToPlaylist = {
                                 viewModel.resolveSongForJob(job) { song -> playlistTargetSong = song }
                             },
+                            onOpenFile = job.mediaStoreUri?.takeIf { it.isNotBlank() }?.let { uriStr ->
+                                {
+                                    runCatching {
+                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(Uri.parse(uriStr), "audio/*")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "Open audio with"))
+                                    }
+                                    Unit
+                                }
+                            },
+                            onDeleteOwnedFile = { deleteFileConfirmJob = job },
                         )
                     }
                 }
@@ -344,6 +361,40 @@ fun DownloadsScreen(
             },
         )
     }
+
+    deleteFileConfirmJob?.let { targetJob ->
+        AlertDialog(
+            onDismissRequest = { deleteFileConfirmJob = null },
+            containerColor = FsxColors.ElevatedSurface,
+            title = { Text("Delete Downloaded File?", color = Color.White) },
+            text = {
+                Text(
+                    "This permanently deletes \"${targetJob.title}\" (${targetJob.outputPath ?: "Music/FSX"}) from device storage and removes it from your FSX library.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FsxColors.TextSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteOwnedDownloadFile(targetJob.id)
+                        deleteFileConfirmJob = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FsxColors.Error,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text("Delete File")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteFileConfirmJob = null }) {
+                    Text("Cancel", color = FsxColors.TextSecondary)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -368,6 +419,8 @@ internal fun ManagedDownloadCard(
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
     onAddToPlaylist: () -> Unit,
+    onOpenFile: (() -> Unit)? = null,
+    onDeleteOwnedFile: (() -> Unit)? = null,
 ) {
     var showMenu by remember { mutableStateOf(false) }
 
@@ -507,11 +560,25 @@ internal fun ManagedDownloadCard(
                                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, null) },
                                     onClick = { showMenu = false; onAddToPlaylist() },
                                 )
+                                if (onOpenFile != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Open Audio File") },
+                                        leadingIcon = { Icon(Icons.Filled.FolderOpen, null) },
+                                        onClick = { showMenu = false; onOpenFile() },
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Remove from History") },
-                                    leadingIcon = { Icon(Icons.Filled.Delete, null) },
+                                    leadingIcon = { Icon(Icons.Filled.Clear, null) },
                                     onClick = { showMenu = false; onDelete() },
                                 )
+                                if (onDeleteOwnedFile != null && !job.mediaStoreUri.isNullOrBlank()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Delete File from Storage", color = FsxColors.Error) },
+                                        leadingIcon = { Icon(Icons.Filled.Delete, null, tint = FsxColors.Error) },
+                                        onClick = { showMenu = false; onDeleteOwnedFile() },
+                                    )
+                                }
                             }
                         }
                     }
@@ -537,11 +604,15 @@ internal fun ManagedDownloadCard(
             }
 
             if (job.status == DownloadStatus.COMPLETED && !job.outputPath.isNullOrBlank()) {
+                val pathLine = buildString {
+                    append(job.outputPath)
+                    if (!job.processingSummary.isNullOrBlank()) append(" • ${job.processingSummary}")
+                }
                 Text(
-                    job.outputPath,
+                    pathLine,
                     style = MaterialTheme.typography.labelSmall,
                     color = FsxColors.TextTertiary,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 4.dp),
                 )

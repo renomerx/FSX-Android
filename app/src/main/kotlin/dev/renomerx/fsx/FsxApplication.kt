@@ -6,6 +6,7 @@ package dev.renomerx.fsx
 
 import android.app.Application
 import dagger.hilt.android.HiltAndroidApp
+import dev.renomerx.fsx.core.datastore.FsxPreferences
 import dev.renomerx.fsx.core.scanner.download.DownloadRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import javax.inject.Inject
 class FsxApplication : Application() {
 
     @Inject lateinit var downloadRepository: DownloadRepository
+    @Inject lateinit var preferences: FsxPreferences
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -28,6 +30,8 @@ class FsxApplication : Application() {
         }
         Timber.i("FSX Music Player - by Renomerx (https://github.com/renomerx)")
         appScope.launch {
+            runCatching { preferences.migrateLegacyAcquisitionPreferences() }
+                .onFailure { Timber.w(it, "Legacy preference migration failed") }
             runCatching { downloadRepository.reconcileInterruptedJobs() }
                 .onFailure { Timber.w(it, "Startup download reconciliation failed") }
         }

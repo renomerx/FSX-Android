@@ -58,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +72,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -491,6 +493,9 @@ private fun DiscoverSection(
     val jobs              by discoveryViewModel.jobs.collectAsStateWithLifecycle()
     val activeCount        = jobs.count { it.status.isActive }
     val uriHandler         = LocalUriHandler.current
+    var homeFieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -515,7 +520,7 @@ private fun DiscoverSection(
                     "Open Discover →",
                     style = MaterialTheme.typography.labelSmall,
                     color = FsxColors.EmeraldAccent,
-                    modifier = Modifier.clickable { onOpenDiscover(discoveryState.query.takeIf { it.isNotBlank() }) },
+                    modifier = Modifier.clickable { onOpenDiscover(homeFieldValue.text.takeIf { it.isNotBlank() }) },
                 )
             }
         }
@@ -526,8 +531,11 @@ private fun DiscoverSection(
             verticalAlignment     = Alignment.CenterVertically,
         ) {
             OutlinedTextField(
-                value         = discoveryState.query,
-                onValueChange = { discoveryViewModel.onQueryChange(it, autoDebounce = false) },
+                value         = homeFieldValue,
+                onValueChange = { next ->
+                    homeFieldValue = next
+                    discoveryViewModel.onRawQueryChange(next.text)
+                },
                 modifier      = Modifier.weight(1f),
                 placeholder   = { Text("Search song title or paste Spotify link...", color = FsxColors.TextTertiary, fontSize = 13.sp) },
                 singleLine    = true,
@@ -542,10 +550,10 @@ private fun DiscoverSection(
                     unfocusedContainerColor = FsxColors.ElevatedSurface,
                 ),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch  = { discoveryViewModel.searchRemote(discoveryState.query) }),
+                keyboardActions = KeyboardActions(onSearch  = { discoveryViewModel.submitExplicitSearch(homeFieldValue.text) }),
             )
             Button(
-                onClick        = { discoveryViewModel.searchRemote(discoveryState.query) },
+                onClick        = { discoveryViewModel.submitExplicitSearch(homeFieldValue.text) },
                 colors         = ButtonDefaults.buttonColors(containerColor = FsxColors.ControlActive),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 shape          = RoundedCornerShape(12.dp),
@@ -576,7 +584,7 @@ private fun DiscoverSection(
             Row(
                 modifier          = Modifier
                     .fillMaxWidth()
-                    .clickable { onOpenDiscover(discoveryState.query.ifBlank { track.title }) }
+                    .clickable { onOpenDiscover(homeFieldValue.text.ifBlank { track.title }) }
                     .padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

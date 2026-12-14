@@ -7,7 +7,6 @@ package dev.renomerx.fsx.feature.settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -25,13 +24,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -62,11 +63,14 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.renomerx.fsx.core.common.extensions.formatFileSize
+import dev.renomerx.fsx.core.datastore.AcquisitionMode
+import dev.renomerx.fsx.core.datastore.ArtworkQualityPreference
+import dev.renomerx.fsx.core.datastore.DuplicatePolicy
 import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
+import dev.renomerx.fsx.core.provider.ExtractionCapabilityStatus
 import dev.renomerx.fsx.core.provider.ProviderAvailability
 import dev.renomerx.fsx.core.provider.ProviderCapability
 import dev.renomerx.fsx.core.provider.ProviderStatusEntry
-import dev.renomerx.fsx.core.provider.ProviderType
 import dev.renomerx.fsx.core.ui.theme.FsxColors
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -78,9 +82,6 @@ fun SettingsScreen(
     val viewModel: ProviderSettingsViewModel = hiltViewModel()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-    var gatewayDraft by remember(uiState.spotidownGatewayUrl) {
-        mutableStateOf(uiState.spotidownGatewayUrl)
-    }
     var jamendoDraft by remember(uiState.jamendoClientId) {
         mutableStateOf(uiState.jamendoClientId)
     }
@@ -107,12 +108,12 @@ fun SettingsScreen(
                 }
                 Column(modifier = Modifier.padding(start = 4.dp)) {
                     Text(
-                        "Providers & Downloads",
+                        "Advanced Download Settings",
                         style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                         color = Color.White,
                     )
                     Text(
-                        "Source priority, SpotiDown adapter, storage & concurrency",
+                        "FSX Precision Music Engine, audio processing & storage",
                         style = MaterialTheme.typography.bodySmall,
                         color = FsxColors.TextTertiary,
                     )
@@ -126,7 +127,7 @@ fun SettingsScreen(
                         color = FsxColors.EmeraldAccent,
                     )
                 } else {
-                    Icon(Icons.Filled.Refresh, "Refresh health", tint = FsxColors.EmeraldAccent)
+                    Icon(Icons.Filled.Refresh, "Refresh diagnostics", tint = FsxColors.EmeraldAccent)
                 }
             }
         }
@@ -172,11 +173,11 @@ fun SettingsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Preferred Provider Selection
+            // 1. Default Acquisition Mode
             item {
-                SettingsCard(title = "Preferred Download Provider", icon = Icons.Filled.Settings) {
+                SettingsCard(title = "FSX Smart Download Mode", icon = Icons.Filled.Tune) {
                     Text(
-                        "FSX prioritizes your selected provider first and falls back across other permitted sources when fallback is enabled.",
+                        "FSX Precision Music Engine coordinates track identification, catalog metadata, recording matching, permitted audio resolution, tagging, and library sync.",
                         style = MaterialTheme.typography.bodySmall,
                         color = FsxColors.TextSecondary,
                     )
@@ -186,14 +187,14 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         listOf(
-                            ProviderType.SPOTIDOWN to "SpotiDown",
-                            ProviderType.ARCHIVE_ORG to "Internet Archive",
-                            ProviderType.JAMENDO to "Jamendo",
-                            ProviderType.DIRECT_URL to "Direct URL",
-                        ).forEach { (type, label) ->
+                            AcquisitionMode.FSX_SMART_DOWNLOAD to "FSX Smart Download",
+                            AcquisitionMode.MANUAL_SOURCE_SELECTION to "Manual Source Choice",
+                            AcquisitionMode.ARCHIVE_ORG_ONLY to "Archive.org Only",
+                            AcquisitionMode.DIRECT_URL_ONLY to "Direct HTTPS Only",
+                        ).forEach { (mode, label) ->
                             FilterChip(
-                                selected = uiState.preferredProvider == type,
-                                onClick = { viewModel.setPreferredProvider(type) },
+                                selected = uiState.acquisitionMode == mode,
+                                onClick = { viewModel.setAcquisitionMode(mode) },
                                 label = { Text(label) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = FsxColors.EmeraldAccent,
@@ -204,70 +205,298 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
                     SettingSwitchRow(
-                        title = "Automatic provider fallback",
-                        subtitle = "Try next enabled source if preferred provider is unavailable",
+                        title = "Automatic permitted-source fallback",
+                        subtitle = "Check alternative open-access sources when primary source lacks audio",
                         checked = uiState.fallbackEnabled,
                         onCheckedChange = viewModel::setFallbackEnabled,
                     )
                 }
             }
 
-            // SpotiDown Adapter Configuration
+            // 2. Audio Processing & Format Preferences
             item {
-                SettingsCard(title = "SpotiDown Adapter", icon = Icons.Filled.Security) {
+                SettingsCard(title = "Audio Processing & Output Format", icon = Icons.Filled.AudioFile) {
                     Text(
-                        "SpotiDown is isolated behind an adapter boundary. Public spotidown.app uses Turnstile/CAPTCHA verification; FSX never bypasses anti-bot gates. Configure an authorized HTTPS gateway or enable honest challenge probing.",
+                        uiState.audioProcessingCaps.losslessPreservationNote,
                         style = MaterialTheme.typography.bodySmall,
                         color = FsxColors.TextSecondary,
                     )
                     Spacer(Modifier.height(8.dp))
                     SettingSwitchRow(
-                        title = "Enable SpotiDown candidate",
-                        subtitle = "Allow SpotiDown in Spotify link resolution",
-                        checked = uiState.spotidownEnabled,
-                        onCheckedChange = viewModel::setSpotidownEnabled,
+                        title = "Preserve original audio format",
+                        subtitle = "Keep source FLAC, M4A, AAC, OGG, Opus, or MP3 streams untouched (recommended)",
+                        checked = uiState.preserveOriginalAudioFormat,
+                        onCheckedChange = viewModel::setPreserveOriginalAudioFormat,
                     )
-                    SettingSwitchRow(
-                        title = "Probe public site when no gateway is set",
-                        subtitle = "Reports live Turnstile/CAPTCHA or rate-limit state",
-                        checked = uiState.spotidownProbePublicSite,
-                        onCheckedChange = viewModel::setSpotidownProbePublicSite,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = gatewayDraft,
-                        onValueChange = { gatewayDraft = it },
-                        label = { Text("Authorized HTTPS Gateway URL (optional)", fontSize = 12.sp) },
-                        placeholder = { Text("https://your-gateway.example.com", fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = FsxColors.EmeraldAccent,
-                            unfocusedBorderColor = FsxColors.ControlDimmed,
-                        ),
-                    )
+                    if (uiState.audioProcessingCaps.mp3ConversionSupported) {
+                        SettingSwitchRow(
+                            title = "Convert WAV/non-MP3 audio to MP3",
+                            subtitle = "Uses ${uiState.audioProcessingCaps.encoderEngineName}; never upscales lower-bitrate MP3s",
+                            checked = uiState.convertToMp3Enabled,
+                            onCheckedChange = viewModel::setConvertToMp3Enabled,
+                        )
+                    }
+                    if (uiState.convertToMp3Enabled && uiState.audioProcessingCaps.supportedMp3BitratesKbps.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("MP3 Output Bitrate (CBR)", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            uiState.audioProcessingCaps.supportedMp3BitratesKbps.forEach { kbps ->
+                                FilterChip(
+                                    selected = uiState.mp3BitrateKbps == kbps,
+                                    onClick = { viewModel.setMp3BitrateKbps(kbps) },
+                                    label = { Text("$kbps kbps") },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = FsxColors.EmeraldAccent,
+                                        selectedLabelColor = FsxColors.Black,
+                                        containerColor = FsxColors.CardSurface,
+                                        labelColor = FsxColors.TextSecondary,
+                                    ),
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
-                    Button(
-                        onClick = { viewModel.saveSpotidownGatewayUrl(gatewayDraft) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = FsxColors.EmeraldAccent,
-                            contentColor = FsxColors.Black,
-                        ),
-                    ) {
-                        Text("Save Gateway URL")
+                    Text("Source Quality Preference (when source offers variants)", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("BEST_AVAILABLE" to "Best Available", "LOSSLESS" to "Lossless", "HIGH" to "High", "MEDIUM" to "Medium").forEach { (key, label) ->
+                            FilterChip(
+                                selected = uiState.preferredQuality == key,
+                                onClick = { viewModel.setPreferredQuality(key) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
                     }
                 }
             }
 
-            // Jamendo Client ID Configuration
+            // 3. Queue, Transfers, Metadata & Storage
+            item {
+                SettingsCard(title = "Queue, Storage & Metadata", icon = Icons.Filled.Storage) {
+                    uiState.storageInfo?.let { info ->
+                        Text(
+                            "Library folder: ${info.path} • ${info.fileCount} files (${info.totalBytes.formatFileSize()}) • ${info.freeBytes.formatFileSize()} free",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FsxColors.EmeraldAccent,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+
+                    Text("Max Concurrent Downloads", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(1, 2, 3, 4).forEach { count ->
+                            FilterChip(
+                                selected = uiState.maxConcurrentDownloads == count,
+                                onClick = { viewModel.setMaxConcurrentDownloads(count) },
+                                label = { Text("$count") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text("Folder Structure in Music/FSX/", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            StorageOrganizationMode.ARTIST_ALBUM to "Artist / Album / Track",
+                            StorageOrganizationMode.ARTIST_ONLY to "Artist / Track",
+                            StorageOrganizationMode.FLAT to "Flat (Artist - Title)",
+                        ).forEach { (mode, label) ->
+                            FilterChip(
+                                selected = uiState.storageOrganizationMode == mode,
+                                onClick = { viewModel.setStorageOrganizationMode(mode) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text("Duplicate Recording Handling", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            DuplicatePolicy.SKIP_EXISTING to "Skip if in Library",
+                            DuplicatePolicy.KEEP_BOTH_MANAGED to "Keep Managed Copy",
+                        ).forEach { (policy, label) ->
+                            FilterChip(
+                                selected = uiState.duplicatePolicy == policy,
+                                onClick = { viewModel.setDuplicatePolicy(policy) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text("Max Download File Size", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(50, 150, 300, 500).forEach { mb ->
+                            FilterChip(
+                                selected = uiState.maxDownloadSizeMb == mb,
+                                onClick = { viewModel.setMaxDownloadSizeMb(mb) },
+                                label = { Text("$mb MB") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text("Embedded Artwork Quality", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            ArtworkQualityPreference.HIGH_RES_600 to "High-Res (600px)",
+                            ArtworkQualityPreference.STANDARD_300 to "Standard (300px)",
+                            ArtworkQualityPreference.NONE to "Omit Artwork",
+                        ).forEach { (q, label) ->
+                            FilterChip(
+                                selected = uiState.artworkQualityPreference == q,
+                                onClick = { viewModel.setArtworkQualityPreference(q) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text("Discovery Search Debounce", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(400L to "400 ms", 600L to "600 ms (Default)", 900L to "900 ms").forEach { (ms, label) ->
+                            FilterChip(
+                                selected = uiState.searchDebounceMs == ms,
+                                onClick = { viewModel.setSearchDebounceMs(ms) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    SettingSwitchRow(
+                        title = "Wi-Fi only downloads",
+                        subtitle = "Require unmetered Wi-Fi before starting transfers",
+                        checked = uiState.wifiOnlyDownloads,
+                        onCheckedChange = viewModel::setWifiOnlyDownloads,
+                    )
+                    SettingSwitchRow(
+                        title = "Automatic retry on transient errors",
+                        subtitle = "Bounded exponential backoff on network/429 responses",
+                        checked = uiState.autoRetryFailedDownloads,
+                        onCheckedChange = viewModel::setAutoRetryFailedDownloads,
+                    )
+                    SettingSwitchRow(
+                        title = "HTTP range pause & resume",
+                        subtitle = "Resume paused transfers when server provides matching ETag & Content-Range",
+                        checked = uiState.enableHttpRangeResume,
+                        onCheckedChange = viewModel::setEnableHttpRangeResume,
+                    )
+                    SettingSwitchRow(
+                        title = "Automatic metadata enrichment & tagging",
+                        subtitle = "Write format-aware ID3/FLAC/MP4 tags and offline artwork",
+                        checked = uiState.embedArtworkAndTags,
+                        onCheckedChange = {
+                            viewModel.setEmbedArtworkAndTags(it)
+                            viewModel.setAutoMetadataEnrichment(it)
+                        },
+                    )
+                    SettingSwitchRow(
+                        title = "Automatic library synchronization",
+                        subtitle = "Index completed downloads immediately for offline Media3 playback",
+                        checked = uiState.autoLibrarySync,
+                        onCheckedChange = viewModel::setAutoLibrarySync,
+                    )
+                    SettingSwitchRow(
+                        title = "Foreground download notifications",
+                        subtitle = "Show persistent transfer stage and byte progress in status bar",
+                        checked = uiState.downloadNotificationsEnabled,
+                        onCheckedChange = viewModel::setDownloadNotificationsEnabled,
+                    )
+                }
+            }
+
+            // 4. Component & Extraction Capabilities Diagnostics
+            item {
+                SettingsCard(title = "Acquisition Capabilities & Diagnostics", icon = Icons.Filled.Info) {
+                    val diag = uiState.diagnostics
+                    Text(
+                        "Internal Catalog: ${diag?.catalogSourceName ?: "iTunes Catalog + MusicBrainz"} (${if (diag?.catalogAvailable != false) "Active" else "Unavailable"})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.EmeraldAccent,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Audio Encoder: ${uiState.audioProcessingCaps.encoderEngineName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.TextSecondary,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    when (val ex = diag?.extractionStatus) {
+                        is ExtractionCapabilityStatus.Available -> {
+                            Text(
+                                "${ex.engineName} v${ex.version}: Operational",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = FsxColors.EmeraldAccent,
+                            )
+                        }
+                        is ExtractionCapabilityStatus.Unavailable -> {
+                            Text(
+                                "${ex.componentName}: ${ex.reason}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = FsxColors.Warning,
+                            )
+                            Text(
+                                ex.details,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = FsxColors.TextTertiary,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                        null -> Unit
+                    }
+                }
+            }
+
+            // 5. Jamendo Optional License Key
             item {
                 SettingsCard(title = "Jamendo Optional License Key", icon = Icons.Filled.Settings) {
                     Text(
-                        "Jamendo provides Creative Commons tracks. If the shared demo quota is rate-limited, paste your own free Jamendo API client_id.",
+                        "Jamendo provides Creative Commons audio. If shared demo quota is rate-limited, configure your own Jamendo client_id.",
                         style = MaterialTheme.typography.bodySmall,
                         color = FsxColors.TextSecondary,
                     )
@@ -298,10 +527,10 @@ fun SettingsScreen(
                 }
             }
 
-            // Registered Providers Status List
+            // 6. Active Audio & Identification Sources
             item {
                 Text(
-                    "Registered Sources",
+                    "Permitted Sources",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                     color = FsxColors.TextPrimary,
                     modifier = Modifier.padding(top = 4.dp),
@@ -313,109 +542,6 @@ fun SettingsScreen(
                     entry = entry,
                     onToggle = { enabled -> viewModel.setProviderEnabled(entry.providerType, enabled) },
                 )
-            }
-
-            // Download & Storage Preferences
-            item {
-                SettingsCard(title = "Download & Storage Behavior", icon = Icons.Filled.Storage) {
-                    uiState.storageInfo?.let { info ->
-                        Text(
-                            "Library folder: ${info.path} • ${info.fileCount} files (${info.totalBytes.formatFileSize()}) • ${info.freeBytes.formatFileSize()} free",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = FsxColors.EmeraldAccent,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                    }
-
-                    Text("Max Concurrent Downloads", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(1, 2, 3, 4).forEach { count ->
-                            FilterChip(
-                                selected = uiState.maxConcurrentDownloads == count,
-                                onClick = { viewModel.setMaxConcurrentDownloads(count) },
-                                label = { Text("$count") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = FsxColors.EmeraldAccent,
-                                    selectedLabelColor = FsxColors.Black,
-                                    containerColor = FsxColors.CardSurface,
-                                    labelColor = FsxColors.TextSecondary,
-                                ),
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-                    Text("Folder Organization in Music/FSX/", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(
-                            StorageOrganizationMode.ARTIST_ALBUM to "Artist / Album / Track",
-                            StorageOrganizationMode.ARTIST_ONLY to "Artist / Track",
-                            StorageOrganizationMode.FLAT to "Flat (Artist - Title)",
-                        ).forEach { (mode, label) ->
-                            FilterChip(
-                                selected = uiState.storageOrganizationMode == mode,
-                                onClick = { viewModel.setStorageOrganizationMode(mode) },
-                                label = { Text(label) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = FsxColors.EmeraldAccent,
-                                    selectedLabelColor = FsxColors.Black,
-                                    containerColor = FsxColors.CardSurface,
-                                    labelColor = FsxColors.TextSecondary,
-                                ),
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-                    Text("Max File Size Limit", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(50, 150, 300, 500).forEach { mb ->
-                            FilterChip(
-                                selected = uiState.maxDownloadSizeMb == mb,
-                                onClick = { viewModel.setMaxDownloadSizeMb(mb) },
-                                label = { Text("$mb MB") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = FsxColors.EmeraldAccent,
-                                    selectedLabelColor = FsxColors.Black,
-                                    containerColor = FsxColors.CardSurface,
-                                    labelColor = FsxColors.TextSecondary,
-                                ),
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-                    Text("Preferred Audio Quality (when offered)", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("BEST_AVAILABLE" to "Best Available", "LOSSLESS" to "Lossless", "HIGH" to "High", "MEDIUM" to "Medium").forEach { (key, label) ->
-                            FilterChip(
-                                selected = uiState.preferredQuality == key,
-                                onClick = { viewModel.setPreferredQuality(key) },
-                                label = { Text(label) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = FsxColors.EmeraldAccent,
-                                    selectedLabelColor = FsxColors.Black,
-                                    containerColor = FsxColors.CardSurface,
-                                    labelColor = FsxColors.TextSecondary,
-                                ),
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-                    SettingSwitchRow(
-                        title = "Wi-Fi only downloads",
-                        subtitle = "Require unmetered Wi-Fi before starting transfers",
-                        checked = uiState.wifiOnlyDownloads,
-                        onCheckedChange = viewModel::setWifiOnlyDownloads,
-                    )
-                    SettingSwitchRow(
-                        title = "Embed metadata tags & album artwork",
-                        subtitle = "Write ID3/Vorbis/MP4 tags and offline cover art",
-                        checked = uiState.embedArtworkAndTags,
-                        onCheckedChange = viewModel::setEmbedArtworkAndTags,
-                    )
-                }
             }
         }
     }
@@ -450,24 +576,11 @@ private fun ProviderStatusCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            entry.displayName,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = Color.White,
-                        )
-                        if (entry.isPreferred) {
-                            Text(
-                                "PREFERRED",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = FsxColors.EmeraldAccent,
-                                fontSize = 9.sp,
-                                modifier = Modifier
-                                    .background(FsxColors.EmeraldSubtle, RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 5.dp, vertical = 1.dp),
-                            )
-                        }
-                    }
+                    Text(
+                        entry.displayName,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = Color.White,
+                    )
                     Text(
                         statusLabel,
                         style = MaterialTheme.typography.labelSmall,

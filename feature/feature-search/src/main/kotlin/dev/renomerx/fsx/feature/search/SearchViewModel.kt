@@ -11,6 +11,7 @@ import dev.renomerx.fsx.core.scanner.repository.SongRepository
 import dev.renomerx.fsx.core.search.FsxSearchEngine
 import dev.renomerx.fsx.core.search.SearchResults
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,35 +19,43 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
 data class SearchUiState(
-    val query         : String        = "",
+    val displayedQuery: String        = "",
     val results       : SearchResults = SearchResults(),
     val isSearching   : Boolean       = false,
     val isRemoteLink  : Boolean       = false,
     val recentSearches: List<String>  = emptyList(),
     val activeFilter  : SearchFilter  = SearchFilter.ALL,
-)
+) {
+    // Compatibility alias for callers reading uiState.query
+    val query: String get() = displayedQuery
+}
 
 enum class SearchFilter { ALL, SONGS, ALBUMS, ARTISTS }
 
-@OptIn(FlowPreview::class)
+@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class SearchViewModel @Inject constructor(
     private val songRepository: SongRepository,
     private val searchEngine  : FsxSearchEngine,
 ) : ViewModel() {
 
-    private val _uiState      = MutableStateFlow(SearchUiState())
+    private val _uiState        = MutableStateFlow(SearchUiState())
     val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
 
-    private val _query        = MutableStateFlow("")
+    private val _rawQuery       = MutableStateFlow("")
+    val rawQuery: StateFlow<String> = _rawQuery.asStateFlow()
+
     private val _recentSearches = MutableStateFlow<List<String>>(emptyList())
+    private val searchGeneration = AtomicLong(0L)
 
     @Volatile private var allSongs   = listOf<Song>()
     @Volatile private var allAlbums  = listOf<Album>()
@@ -58,54 +67,75 @@ class SearchViewModel @Inject constructor(
     }
 
     private fun loadLibrary() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             combine(
                 songRepository.getAllSongs(),
                 songRepository.getAllAlbums(),
                 songRepository.getAllArtists(),
             ) { songs, albums, artists ->
+                Triple(songs, albums, artists)
+            }.collect { (songs, albums, artists) ->
                 allSongs   = songs
                 allAlbums  = albums
                 allArtists = artists
-            }.collect {}
+            }
         }
     }
 
     private fun observeQuery() {
         viewModelScope.launch {
-            _query
-                .debounce(200)
-                .distinctUntilChanged()
-                .collectLatest { query ->
-                    if (query.isBlank()) {
-                        _uiState.update { it.copy(results = SearchResults(), isSearching = false) }
-                        return@collectLatest
+            _rawQuery
+                .debounce(200L)
+                .distinctUntilChangedBy { it.trim() }
+                .mapLatest { raw ->
+                    val trimmed = raw.trim()
+                    val gen = searchGeneration.incrementAndGet()
+                    if (trimmed.isEmpty()) {
+                        gen to Triple("", SearchResults(), false)
+                    } else {
+                        _uiState.update { it.copy(isSearching = true) }
+                        val res = withContext(Dispatchers.Default) {
+                            searchEngine.searchAll(trimmed, allSongs, allAlbums, allArtists)
+                        }
+                        val isLink = SpotifyLinkParser.parse(trimmed) != null ||
+                            trimmed.startsWith("https://", ignoreCase = true)
+                        gen to Triple(trimmed, res, isLink)
                     }
-                    _uiState.update { it.copy(isSearching = true) }
-                    val results = withContext(Dispatchers.Default) {
-                        searchEngine.searchAll(query, allSongs, allAlbums, allArtists)
+                }
+                .collectLatest { (gen, data) ->
+                    if (gen != searchGeneration.get()) return@collectLatest
+                    val (q, res, isLink) = data
+                    _uiState.update {
+                        it.copy(
+                            displayedQuery = q,
+                            results = res,
+                            isSearching = false,
+                            isRemoteLink = isLink,
+                        )
                     }
-                    _uiState.update { it.copy(results = results, isSearching = false) }
                 }
         }
     }
 
     fun onQueryChange(query: String) {
-        _query.value = query
+        // Never trim/modify editable text; store verbatim raw string for debounced pipeline
+        _rawQuery.value = query
         val isLink = SpotifyLinkParser.parse(query) != null || query.trim().startsWith("https://", ignoreCase = true)
-        _uiState.update { it.copy(query = query, isRemoteLink = isLink) }
+        _uiState.update { it.copy(isRemoteLink = isLink) }
     }
 
     fun onSearch(query: String) {
-        if (query.isBlank()) return
-        val updated = (_recentSearches.value + query).distinct().takeLast(8)
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        val updated = (_recentSearches.value + clean).distinct().takeLast(8)
         _recentSearches.value = updated
         _uiState.update { it.copy(recentSearches = updated) }
     }
 
     fun clearQuery() {
-        _query.value = ""
-        _uiState.update { it.copy(query = "", results = SearchResults()) }
+        searchGeneration.incrementAndGet()
+        _rawQuery.value = ""
+        _uiState.update { it.copy(displayedQuery = "", results = SearchResults(), isSearching = false, isRemoteLink = false) }
     }
 
     fun setFilter(filter: SearchFilter) {

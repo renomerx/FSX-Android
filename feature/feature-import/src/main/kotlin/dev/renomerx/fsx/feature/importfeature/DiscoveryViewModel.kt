@@ -8,39 +8,58 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.renomerx.fsx.core.common.extensions.normalizeForSearch
 import dev.renomerx.fsx.core.common.result.ErrorCode
 import dev.renomerx.fsx.core.common.result.FsxResult
+import dev.renomerx.fsx.core.datastore.AcquisitionMode
 import dev.renomerx.fsx.core.datastore.FsxPreferences
 import dev.renomerx.fsx.core.model.Playlist
 import dev.renomerx.fsx.core.model.Song
 import dev.renomerx.fsx.core.provider.AudioFormatOption
-import dev.renomerx.fsx.core.provider.CompositeTrackResolver
-import dev.renomerx.fsx.core.provider.ExternalTrackIdentifier
+import dev.renomerx.fsx.core.provider.FsxEngineMode
+import dev.renomerx.fsx.core.provider.FsxPrecisionMusicEngine
 import dev.renomerx.fsx.core.provider.ProviderStatusEntry
 import dev.renomerx.fsx.core.provider.ProviderType
 import dev.renomerx.fsx.core.provider.RemoteTrack
 import dev.renomerx.fsx.core.provider.SpotifyLinkParser
 import dev.renomerx.fsx.core.provider.TrackMatchResult
+import dev.renomerx.fsx.core.provider.TrackMatcher
 import dev.renomerx.fsx.core.scanner.download.DownloadRepository
 import dev.renomerx.fsx.core.scanner.download.DownloadRequest
 import dev.renomerx.fsx.core.scanner.repository.PlaylistRepository
 import dev.renomerx.fsx.core.scanner.repository.SongRepository
 import dev.renomerx.fsx.core.scanner.storage.FsxStorageManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
+
+data class ProgrammaticTextEvent(
+    val text: String,
+    val token: Long,
+)
 
 data class TrackDetailsState(
     val track: RemoteTrack,
@@ -53,31 +72,66 @@ data class TrackDetailsState(
 )
 
 data class DiscoveryUiState(
-    val query           : String                        = "",
+    val displayedQuery  : String                        = "",
+    val localMatches    : List<Song>                    = emptyList(),
     val remoteResults   : List<RemoteTrack>             = emptyList(),
     val uncertainResults: List<TrackMatchResult>        = emptyList(),
     val isSearching     : Boolean                       = false,
     val activeProvider  : ProviderType?                 = null,
+    val acquisitionMode : AcquisitionMode               = AcquisitionMode.FSX_SMART_DOWNLOAD,
     val error           : String?                       = null,
     val statusNotice    : String?                       = null,
     val providerStatuses: List<ProviderStatusEntry>   = emptyList(),
     val storageInfo     : FsxStorageManager.StorageInfo? = null,
     val trackDetails    : TrackDetailsState?            = null,
     val hasSearched     : Boolean                       = false,
+    val programTextEvent: ProgrammaticTextEvent?        = null,
 )
 
+@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 @HiltViewModel
-class DiscoveryViewModel @Inject constructor(
+class DiscoveryViewModel internal constructor(
     private val storageManager    : FsxStorageManager,
     private val downloadRepository: DownloadRepository,
-    private val compositeResolver : CompositeTrackResolver,
+    private val precisionEngine   : FsxPrecisionMusicEngine,
     private val songRepository    : SongRepository,
     private val playlistRepository: PlaylistRepository,
     private val preferences       : FsxPreferences,
+    private val ioDispatcher      : CoroutineDispatcher,
+    private val defaultDispatcher : CoroutineDispatcher,
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        storageManager    : FsxStorageManager,
+        downloadRepository: DownloadRepository,
+        precisionEngine   : FsxPrecisionMusicEngine,
+        songRepository    : SongRepository,
+        playlistRepository: PlaylistRepository,
+        preferences       : FsxPreferences,
+    ) : this(
+        storageManager = storageManager,
+        downloadRepository = downloadRepository,
+        precisionEngine = precisionEngine,
+        songRepository = songRepository,
+        playlistRepository = playlistRepository,
+        preferences = preferences,
+        ioDispatcher = Dispatchers.IO,
+        defaultDispatcher = Dispatchers.Default,
+    )
 
     private val _uiState = MutableStateFlow(DiscoveryUiState())
     val uiState: StateFlow<DiscoveryUiState> = _uiState.asStateFlow()
+
+    /**
+     * Authoritative raw editable query text. Never trimmed or overwritten by
+     * async normalization or remote search responses.
+     */
+    private val _rawQuery = MutableStateFlow("")
+    val rawQuery: StateFlow<String> = _rawQuery.asStateFlow()
+
+    private val _selectedProvider = MutableStateFlow<ProviderType?>(null)
+    private val _explicitTrigger = MutableStateFlow(0L)
 
     val jobs: StateFlow<List<DownloadJob>> = downloadRepository
         .observeAllJobs()
@@ -88,19 +142,35 @@ class DiscoveryViewModel @Inject constructor(
         .observePlaylists()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    private var debounceJob: Job? = null
-    private var activeSearchJob: Job? = null
-    private var searchGeneration = 0L
+    @Volatile private var cachedLocalSongs: List<Song> = emptyList()
+    @Volatile private var inFlightSearchKey: String? = null
+    private val searchGeneration = AtomicLong(0L)
+    private val programTextCounter = AtomicLong(0L)
+    private var explicitSearchJob: Job? = null
+
+    private data class RemoteSearchSpec(
+        val raw: String,
+        val normalizedKey: String,
+        val provider: ProviderType?,
+        val mode: AcquisitionMode,
+        val debounceMs: Long,
+        val explicitSeq: Long,
+        val isDirectLink: Boolean,
+    )
 
     init {
         initializeStorageAndProviders()
+        observeLocalSongs()
+        observeAcquisitionPreferences()
+        observeLocalInstantSearch()
+        observeDebouncedRemoteDiscovery()
     }
 
     fun initializeStorageAndProviders() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             storageManager.cleanupTempFiles()
             val info = storageManager.getStorageInfo()
-            val statuses = runCatching { compositeResolver.providerStatuses() }.getOrDefault(emptyList())
+            val statuses = runCatching { precisionEngine.registry.statusSnapshot() }.getOrDefault(emptyList())
             _uiState.update { it.copy(storageInfo = info, providerStatuses = statuses) }
         }
     }
@@ -108,123 +178,305 @@ class DiscoveryViewModel @Inject constructor(
     fun refreshStorageAndProviders() = initializeStorageAndProviders()
 
     private fun loadStorageInfo() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             val info = storageManager.getStorageInfo()
             _uiState.update { it.copy(storageInfo = info) }
         }
     }
 
-    fun onQueryChange(query: String, autoDebounce: Boolean = true) {
-        _uiState.update { it.copy(query = query, error = null) }
-        debounceJob?.cancel()
-        val trimmed = query.trim()
-        if (trimmed.isEmpty()) {
-            activeSearchJob?.cancel()
-            searchGeneration++
-            _uiState.update {
-                it.copy(
-                    remoteResults = emptyList(),
-                    uncertainResults = emptyList(),
-                    isSearching = false,
-                    hasSearched = false,
-                    statusNotice = null,
-                )
-            }
-            return
-        }
-        if (autoDebounce) {
-            val isDirectLink = SpotifyLinkParser.parse(trimmed) != null
-            if (isDirectLink || trimmed.length >= 2) {
-                debounceJob = viewModelScope.launch {
-                    delay(if (isDirectLink) 120L else 420L)
-                    searchRemote(trimmed, _uiState.value.activeProvider)
-                }
+    private fun observeLocalSongs() {
+        viewModelScope.launch(ioDispatcher) {
+            songRepository.getAllSongs().collect { songs ->
+                cachedLocalSongs = songs
             }
         }
     }
 
-    fun searchRemote(query: String, provider: ProviderType? = _uiState.value.activeProvider) {
-        debounceJob?.cancel()
-        val trimmed = query.trim()
+    private fun observeAcquisitionPreferences() {
+        viewModelScope.launch {
+            preferences.acquisitionMode.collect { mode ->
+                _uiState.update { it.copy(acquisitionMode = mode) }
+            }
+        }
+    }
+
+    private fun observeLocalInstantSearch() {
+        viewModelScope.launch {
+            _rawQuery
+                .debounce(80L)
+                .map { it.trim() }
+                .distinctUntilChanged()
+                .collectLatest { trimmed ->
+                    if (trimmed.isEmpty() || SpotifyLinkParser.parse(trimmed) != null || trimmed.startsWith("https://", true)) {
+                        _uiState.update { it.copy(localMatches = emptyList()) }
+                    } else {
+                        val matches = withContext(defaultDispatcher) {
+                            val norm = TrackMatcher.foldForComparison(trimmed.normalizeForSearch())
+                            val tokens = norm.split(' ').filter { it.isNotBlank() }
+                            if (tokens.isEmpty()) emptyList()
+                            else cachedLocalSongs.filter { s ->
+                                val hay = TrackMatcher.foldForComparison("${s.title} ${s.artist} ${s.album}".normalizeForSearch())
+                                tokens.all { hay.contains(it) }
+                            }.take(5)
+                        }
+                        _uiState.update { it.copy(localMatches = matches) }
+                    }
+                }
+        }
+    }
+
+    private fun observeDebouncedRemoteDiscovery() {
+        viewModelScope.launch {
+            combine(
+                _rawQuery,
+                _selectedProvider,
+                preferences.acquisitionMode,
+                preferences.searchDebounceMs,
+                _explicitTrigger,
+            ) { raw, provider, mode, debounceMs, seq ->
+                val isLink = SpotifyLinkParser.parse(raw) != null || raw.trim().startsWith("https://", true)
+                val normalized = if (isLink) {
+                    raw.trim()
+                } else {
+                    TrackMatcher.foldForComparison(raw.normalizeForSearch())
+                }
+                RemoteSearchSpec(
+                    raw = raw,
+                    normalizedKey = normalized,
+                    provider = provider,
+                    mode = mode,
+                    debounceMs = if (isLink) 150L else debounceMs,
+                    explicitSeq = seq,
+                    isDirectLink = isLink,
+                )
+            }
+                .distinctUntilChanged { old, new ->
+                    old.normalizedKey == new.normalizedKey &&
+                        old.provider == new.provider &&
+                        old.mode == new.mode &&
+                        old.explicitSeq == new.explicitSeq
+                }
+                .flatMapLatest { spec ->
+                    flow {
+                        if (spec.normalizedKey.isEmpty()) {
+                            searchGeneration.incrementAndGet()
+                            inFlightSearchKey = null
+                            _uiState.update {
+                                it.copy(
+                                    displayedQuery = "",
+                                    remoteResults = emptyList(),
+                                    uncertainResults = emptyList(),
+                                    isSearching = false,
+                                    hasSearched = false,
+                                    error = null,
+                                    statusNotice = null,
+                                )
+                            }
+                            return@flow
+                        }
+
+                        // Wait debounce unless triggered explicitly
+                        if (spec.explicitSeq == 0L) {
+                            delay(spec.debounceMs)
+                        }
+
+                        val nonWsChars = spec.normalizedKey.count { !it.isWhitespace() }
+                        if (!spec.isDirectLink && nonWsChars < 2 && spec.explicitSeq == 0L) {
+                            // Minimum query length applies strictly to remote execution, never blocking input
+                            return@flow
+                        }
+
+                        emit(spec)
+                    }
+                }
+                .collectLatest { spec ->
+                    executeRemoteDiscovery(spec)
+                }
+        }
+    }
+
+    /**
+     * Called synchronously from TextField onValueChange. Preserves every character,
+     * leading/trailing/consecutive spaces, punctuation, and Unicode script verbatim.
+     */
+    fun onRawQueryChange(rawText: String) {
+        _rawQuery.value = rawText
+        if (_uiState.value.error != null) {
+            _uiState.update { it.copy(error = null) }
+        }
+    }
+
+    fun selectProviderFilter(provider: ProviderType?) {
+        _selectedProvider.value = provider
+        _uiState.update { it.copy(activeProvider = provider) }
+        val current = _rawQuery.value
+        if (current.trim().isNotEmpty()) {
+            _explicitTrigger.value = searchGeneration.incrementAndGet()
+        }
+    }
+
+    fun submitExplicitSearch(rawText: String = _rawQuery.value, provider: ProviderType? = _selectedProvider.value) {
+        _rawQuery.value = rawText
+        _selectedProvider.value = provider
+        val trimmed = rawText.trim()
         if (trimmed.isBlank()) {
             _uiState.update {
                 it.copy(
                     activeProvider = provider,
-                    error = if (query.isNotEmpty()) "Enter a song title, artist, Spotify track link, or HTTPS audio URL." else null,
+                    error = "Enter a song title, artist, Spotify track link, or HTTPS audio URL.",
                 )
             }
             return
         }
+        explicitSearchJob?.cancel()
+        val myGen = searchGeneration.incrementAndGet()
+        val mode = _uiState.value.acquisitionMode
+        explicitSearchJob = viewModelScope.launch {
+            val normalized = if (SpotifyLinkParser.parse(trimmed) != null || trimmed.startsWith("https://", true)) {
+                trimmed
+            } else {
+                TrackMatcher.foldForComparison(trimmed.normalizeForSearch())
+            }
+            executeRemoteDiscovery(
+                RemoteSearchSpec(
+                    raw = rawText,
+                    normalizedKey = normalized,
+                    provider = provider,
+                    mode = mode,
+                    debounceMs = 0L,
+                    explicitSeq = myGen,
+                    isDirectLink = SpotifyLinkParser.parse(trimmed) != null || trimmed.startsWith("https://", true),
+                ),
+                forcedGeneration = myGen,
+            )
+        }
+    }
 
-        activeSearchJob?.cancel()
-        val myGen = ++searchGeneration
+    fun applyExternalQuery(text: String) {
+        val clean = text.trim()
+        _rawQuery.value = clean
+        _uiState.update {
+            it.copy(
+                programTextEvent = ProgrammaticTextEvent(clean, programTextCounter.incrementAndGet()),
+                error = null,
+            )
+        }
+        if (clean.isNotEmpty()) {
+            submitExplicitSearch(clean, null)
+        }
+    }
 
-        activeSearchJob = viewModelScope.launch {
+    fun clearSearchInput() {
+        searchGeneration.incrementAndGet()
+        explicitSearchJob?.cancel()
+        inFlightSearchKey = null
+        _rawQuery.value = ""
+        _uiState.update {
+            it.copy(
+                displayedQuery = "",
+                remoteResults = emptyList(),
+                uncertainResults = emptyList(),
+                localMatches = emptyList(),
+                isSearching = false,
+                hasSearched = false,
+                error = null,
+                statusNotice = null,
+                programTextEvent = ProgrammaticTextEvent("", programTextCounter.incrementAndGet()),
+            )
+        }
+    }
+
+    private suspend fun executeRemoteDiscovery(
+        spec: RemoteSearchSpec,
+        forcedGeneration: Long? = null,
+    ) {
+        val lookupKey = "${spec.normalizedKey}|${spec.provider}|${spec.mode}"
+        if (forcedGeneration == null && inFlightSearchKey == lookupKey) {
+            return
+        }
+        inFlightSearchKey = lookupKey
+        val myGen = forcedGeneration ?: searchGeneration.incrementAndGet()
+        val trimmedForQuery = spec.raw.trim()
+
+        _uiState.update {
+            it.copy(
+                displayedQuery = trimmedForQuery,
+                activeProvider = spec.provider,
+                isSearching = true,
+                error = null,
+                statusNotice = null,
+                hasSearched = true,
+            )
+        }
+
+        try {
+            val filter = spec.provider?.let { listOf(it) } ?: emptyList()
+            val engineMode = when (spec.mode) {
+                AcquisitionMode.FSX_SMART_DOWNLOAD -> FsxEngineMode.SMART_DEFAULT
+                AcquisitionMode.MANUAL_SOURCE_SELECTION -> FsxEngineMode.MANUAL_SOURCE_SELECTION
+                AcquisitionMode.ARCHIVE_ORG_ONLY -> FsxEngineMode.ARCHIVE_ORG_ONLY
+                AcquisitionMode.DIRECT_URL_ONLY -> FsxEngineMode.DIRECT_URL_ONLY
+            }
+
+            val results = withContext(ioDispatcher) {
+                precisionEngine.discover(trimmedForQuery, mode = engineMode, providerFilter = filter)
+            }
+            if (myGen != searchGeneration.get()) return
+
+            val errBanner = results.queryError?.userMessage()
+            val nonCatalogErrors = results.providerErrors.filterKeys { it != ProviderType.ITUNES_CATALOG }
+            val notice = when {
+                results.resolvedLink?.message != null -> results.resolvedLink!!.message
+                errBanner != null && results.tracks.isNotEmpty() -> errBanner
+                nonCatalogErrors.isNotEmpty() && results.tracks.isEmpty() ->
+                    nonCatalogErrors.values.firstOrNull()?.userMessage()
+                nonCatalogErrors.isNotEmpty() ->
+                    "Notice: " + nonCatalogErrors.entries.joinToString("; ") { (p, e) ->
+                        "${p.name}: ${e.userMessage()}"
+                    }
+                results.tracks.isEmpty() && results.uncertainTracks.isEmpty() ->
+                    "No matching tracks found for \"$trimmedForQuery\". Include artist name or check archive/direct URL options."
+                else -> null
+            }
+
+            val statuses = withContext(ioDispatcher) {
+                runCatching { precisionEngine.registry.statusSnapshot() }.getOrDefault(_uiState.value.providerStatuses)
+            }
+
             _uiState.update {
                 it.copy(
-                    query = query,
-                    activeProvider = provider,
-                    isSearching = true,
-                    error = null,
-                    statusNotice = null,
-                    hasSearched = true,
+                    displayedQuery = trimmedForQuery,
+                    remoteResults = results.tracks,
+                    uncertainResults = results.uncertainTracks,
+                    isSearching = false,
+                    activeProvider = spec.provider,
+                    error = if (results.tracks.isEmpty() && results.resolvedLink == null) errBanner else null,
+                    statusNotice = if (results.tracks.isEmpty() && results.resolvedLink == null && errBanner != null) null else notice,
+                    providerStatuses = statuses,
                 )
             }
-            try {
-                val filter = if (provider != null) listOf(provider) else emptyList()
-                val results = withContext(Dispatchers.IO) {
-                    compositeResolver.search(trimmed, filter)
-                }
-                if (myGen != searchGeneration) return@launch // Prevent stale responses overwriting newer queries
-
-                val errBanner = results.queryError?.userMessage()
-                val notice = when {
-                    errBanner != null && results.tracks.isNotEmpty() -> errBanner
-                    results.providerErrors.isNotEmpty() && results.tracks.isEmpty() ->
-                        results.providerErrors.values.firstOrNull()?.userMessage()
-                    results.providerErrors.isNotEmpty() ->
-                        "Notice: " + results.providerErrors.entries.joinToString("; ") { (p, e) ->
-                            "${p.name}: ${e.userMessage()}"
-                        }
-                    results.tracks.isEmpty() && results.uncertainTracks.isEmpty() ->
-                        "No tracks found for \"$trimmed\". Try including artist name or another provider."
-                    else -> null
-                }
-
-                val statuses = withContext(Dispatchers.IO) {
-                    runCatching { compositeResolver.providerStatuses() }.getOrDefault(_uiState.value.providerStatuses)
-                }
-
-                _uiState.update {
-                    it.copy(
-                        remoteResults = results.tracks,
-                        uncertainResults = results.uncertainTracks,
-                        isSearching = false,
-                        activeProvider = provider,
-                        error = if (results.tracks.isEmpty()) errBanner else null,
-                        statusNotice = if (results.tracks.isEmpty() && errBanner != null) null else notice,
-                        providerStatuses = statuses,
-                    )
-                }
-                Timber.d("Discovery[$myGen]: ${results.tracks.size} tracks + ${results.uncertainTracks.size} uncertain for '$trimmed'")
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (myGen != searchGeneration) return@launch
-                Timber.e(e, "Discovery search failed")
-                _uiState.update {
-                    it.copy(
-                        isSearching = false,
-                        error = "Search failed: ${e.message ?: "Network error"}",
-                    )
-                }
+            Timber.d("Discovery[$myGen]: ${results.tracks.size} tracks + ${results.uncertainTracks.size} uncertain for '$trimmedForQuery'")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            if (myGen != searchGeneration.get()) return
+            Timber.e(e, "Discovery search failed")
+            _uiState.update {
+                it.copy(
+                    isSearching = false,
+                    error = "Search failed: ${e.message ?: "Network error"}",
+                )
+            }
+        } finally {
+            if (inFlightSearchKey == lookupKey) {
+                inFlightSearchKey = null
             }
         }
     }
 
     fun openTrackDetails(track: RemoteTrack) {
         viewModelScope.launch {
-            val localSong = withContext(Dispatchers.IO) {
+            val localSong = withContext(ioDispatcher) {
                 songRepository.findMatchingLocalSong(
                     title = track.title,
                     artist = track.artist,
@@ -240,11 +492,11 @@ class DiscoveryViewModel @Inject constructor(
             val explanation = when {
                 track.canDownload -> null
                 track.provider == ProviderType.SPOTIFY ->
-                    "Spotify identifies metadata only. Configure an authorized SpotiDown gateway in Provider Settings or search an open-access source below."
-                track.isPreviewOnly ->
-                    "This catalog source provides metadata and a 30s preview only; search an open-access download source or import a direct HTTPS audio URL."
+                    "Spotify identifies recording metadata cleanly, but does not offer direct audio downloads. Search open-access sources below or attach an authorized HTTPS audio URL."
+                track.provider == ProviderType.ITUNES_CATALOG ->
+                    "Verified catalog recording (full-length metadata & artwork). Select an open-access download candidate below, paste an authorized HTTPS audio URL, or import a local file."
                 else ->
-                    "${track.provider.name} does not offer direct download for this track."
+                    "${track.provider.name} does not expose a direct downloadable full-length file for this item."
             }
 
             _uiState.update {
@@ -282,8 +534,8 @@ class DiscoveryViewModel @Inject constructor(
 
     private fun loadAlternativesForDetails(track: RemoteTrack) {
         viewModelScope.launch {
-            val alts = withContext(Dispatchers.IO) {
-                runCatching { compositeResolver.findDownloadAlternatives(track) }.getOrDefault(emptyList())
+            val alts = withContext(ioDispatcher) {
+                runCatching { precisionEngine.findDownloadAlternatives(track) }.getOrDefault(emptyList())
             }
             _uiState.update { st ->
                 val details = st.trackDetails ?: return@update st
@@ -308,14 +560,14 @@ class DiscoveryViewModel @Inject constructor(
             return
         }
         val url = selectedFormat?.downloadUrl ?: track.downloadUrl ?: run {
-            _uiState.update { it.copy(error = "No authorized download URL for '${track.title}'.") }
+            _uiState.update { it.copy(error = "No permitted download URL for '${track.title}'.") }
             return
         }
         val formatHint = selectedFormat?.format ?: track.fileFormat
 
         viewModelScope.launch {
             val maxSizeMb = preferences.maxDownloadSizeMb.first()
-            val result = withContext(Dispatchers.IO) {
+            val result = withContext(ioDispatcher) {
                 downloadRepository.queueDownload(
                     DownloadRequest(
                         title = track.title,
@@ -350,11 +602,28 @@ class DiscoveryViewModel @Inject constructor(
                         )
                     }
                 }
-                is FsxResult.Error -> {
-                    _uiState.update { it.copy(error = result.userMessage()) }
-                }
+                is FsxResult.Error -> _uiState.update { it.copy(error = result.userMessage()) }
                 is FsxResult.Loading -> Unit
             }
+        }
+    }
+
+    fun attachAuthorizedUrlToRecording(recording: RemoteTrack, rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+            _uiState.update { it.copy(error = "Only valid public HTTPS audio URLs are allowed.") }
+            return
+        }
+        viewModelScope.launch {
+            val mergedTrack = recording.copy(
+                downloadUrl = trimmed,
+                streamUrl = trimmed,
+                canDownload = true,
+                canStream = true,
+                provider = ProviderType.DIRECT_URL,
+                fileFormat = trimmed.substringAfterLast('.', "").substringBefore('?').lowercase().ifBlank { "mp3" },
+            )
+            downloadTrack(mergedTrack)
         }
     }
 
@@ -366,8 +635,8 @@ class DiscoveryViewModel @Inject constructor(
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isSearching = true, error = null) }
-            val results = withContext(Dispatchers.IO) {
-                compositeResolver.search(trimmed, listOf(ProviderType.DIRECT_URL))
+            val results = withContext(ioDispatcher) {
+                precisionEngine.discover(trimmed, mode = FsxEngineMode.DIRECT_URL_ONLY, providerFilter = listOf(ProviderType.DIRECT_URL))
             }
             val track = results.tracks.firstOrNull()
             if (track != null && track.canDownload) {
@@ -385,7 +654,7 @@ class DiscoveryViewModel @Inject constructor(
     fun importLocalUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) { downloadRepository.importLocalAudioUris(uris) }
+            val res = withContext(ioDispatcher) { downloadRepository.importLocalAudioUris(uris) }
             when (res) {
                 is FsxResult.Success -> {
                     loadStorageInfo()
@@ -398,7 +667,7 @@ class DiscoveryViewModel @Inject constructor(
     }
 
     fun pauseJob(jobId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             when (val res = downloadRepository.pauseJob(jobId)) {
                 is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
                 else -> Unit
@@ -407,7 +676,7 @@ class DiscoveryViewModel @Inject constructor(
     }
 
     fun resumeJob(jobId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             when (val res = downloadRepository.resumeJob(jobId)) {
                 is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
                 else -> Unit
@@ -416,7 +685,7 @@ class DiscoveryViewModel @Inject constructor(
     }
 
     fun retryJob(jobId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             when (val res = downloadRepository.retryJob(jobId)) {
                 is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
                 else -> Unit
@@ -425,18 +694,18 @@ class DiscoveryViewModel @Inject constructor(
     }
 
     fun cancelJob(jobId: String) {
-        viewModelScope.launch(Dispatchers.IO) { downloadRepository.cancelJob(jobId) }
+        viewModelScope.launch(ioDispatcher) { downloadRepository.cancelJob(jobId) }
     }
 
     fun deleteJob(jobId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             downloadRepository.deleteJob(jobId)
             loadStorageInfo()
         }
     }
 
     fun clearCompleted() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             downloadRepository.clearCompleted()
             loadStorageInfo()
         }

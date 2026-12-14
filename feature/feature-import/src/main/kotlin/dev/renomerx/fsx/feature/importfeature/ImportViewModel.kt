@@ -57,21 +57,24 @@ data class DownloadJob(
     val metadataProvenance : String? = null,
     val isrc               : String? = null,
     val recordingVersion   : String? = null,
+    val processingSummary  : String? = null,
 ) {
     val isIndeterminate: Boolean get() = bytesTotal <= 0L && status == DownloadStatus.DOWNLOADING
 }
 
 enum class DownloadStatus(val label: String) {
     QUEUED("Queued"),
-    RESOLVING_TRACK("Resolving track"),
-    RESOLVING_SOURCE("Resolving source"),
+    IDENTIFYING_TRACK("Identifying track"),
     FETCHING_METADATA("Fetching metadata"),
+    MATCHING_RECORDING("Matching recording"),
+    RESOLVING_AUDIO("Resolving audio"),
     DOWNLOADING("Downloading"),
     PAUSED("Paused"),
     VERIFYING_AUDIO("Verifying audio"),
-    PROCESSING_METADATA("Embedding tags"),
-    SAVING("Saving to Music/FSX"),
-    IMPORTING("Indexing library"),
+    PROCESSING_AUDIO("Processing audio"),
+    EMBEDDING_METADATA("Embedding metadata"),
+    SAVING_TO_STORAGE("Saving to Music/FSX"),
+    SYNCHRONIZING_LIBRARY("Syncing library"),
     COMPLETED("Completed"),
     FAILED("Failed"),
     CANCELLED("Cancelled");
@@ -88,15 +91,17 @@ enum class DownloadStatus(val label: String) {
 
 internal fun DownloadJobState.toUiStatus(): DownloadStatus = when (this) {
     DownloadJobState.QUEUED -> DownloadStatus.QUEUED
-    DownloadJobState.RESOLVING_TRACK -> DownloadStatus.RESOLVING_TRACK
-    DownloadJobState.RESOLVING_SOURCE -> DownloadStatus.RESOLVING_SOURCE
+    DownloadJobState.IDENTIFYING_TRACK -> DownloadStatus.IDENTIFYING_TRACK
     DownloadJobState.FETCHING_METADATA -> DownloadStatus.FETCHING_METADATA
+    DownloadJobState.MATCHING_RECORDING -> DownloadStatus.MATCHING_RECORDING
+    DownloadJobState.RESOLVING_AUDIO -> DownloadStatus.RESOLVING_AUDIO
     DownloadJobState.DOWNLOADING -> DownloadStatus.DOWNLOADING
     DownloadJobState.PAUSED -> DownloadStatus.PAUSED
     DownloadJobState.VERIFYING_AUDIO -> DownloadStatus.VERIFYING_AUDIO
-    DownloadJobState.PROCESSING_METADATA -> DownloadStatus.PROCESSING_METADATA
-    DownloadJobState.SAVING -> DownloadStatus.SAVING
-    DownloadJobState.IMPORTING -> DownloadStatus.IMPORTING
+    DownloadJobState.PROCESSING_AUDIO -> DownloadStatus.PROCESSING_AUDIO
+    DownloadJobState.EMBEDDING_METADATA -> DownloadStatus.EMBEDDING_METADATA
+    DownloadJobState.SAVING_TO_STORAGE -> DownloadStatus.SAVING_TO_STORAGE
+    DownloadJobState.SYNCHRONIZING_LIBRARY -> DownloadStatus.SYNCHRONIZING_LIBRARY
     DownloadJobState.COMPLETED -> DownloadStatus.COMPLETED
     DownloadJobState.FAILED -> DownloadStatus.FAILED
     DownloadJobState.CANCELLED -> DownloadStatus.CANCELLED
@@ -127,6 +132,7 @@ internal fun DownloadJobEntity.toUiDomainJob() = DownloadJob(
     metadataProvenance = metadataProvenance,
     isrc = isrc,
     recordingVersion = recordingVersion,
+    processingSummary = processingSummary,
 )
 
 data class ImportUiState(
@@ -231,6 +237,19 @@ class ImportViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             downloadRepository.deleteJob(jobId)
             refreshStorageInfo()
+        }
+    }
+
+    fun deleteOwnedDownloadFile(jobId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            when (val res = downloadRepository.deleteOwnedDownloadFile(jobId)) {
+                is FsxResult.Success -> {
+                    refreshStorageInfo()
+                    _uiState.update { it.copy(statusNotice = "Deleted downloaded file from Music/FSX and library.") }
+                }
+                is FsxResult.Error -> _uiState.update { it.copy(error = res.userMessage()) }
+                is FsxResult.Loading -> Unit
+            }
         }
     }
 
