@@ -7,6 +7,7 @@ package dev.renomerx.fsx
 import android.app.Application
 import dagger.hilt.android.HiltAndroidApp
 import dev.renomerx.fsx.core.datastore.FsxPreferences
+import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
 import dev.renomerx.fsx.core.scanner.download.DownloadRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,7 @@ class FsxApplication : Application() {
 
     @Inject lateinit var downloadRepository: DownloadRepository
     @Inject lateinit var preferences: FsxPreferences
+    @Inject lateinit var extractionAdapter: PermittedExtractionAdapter
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -34,6 +36,11 @@ class FsxApplication : Application() {
                 .onFailure { Timber.w(it, "Legacy preference migration failed") }
             runCatching { downloadRepository.reconcileInterruptedJobs() }
                 .onFailure { Timber.w(it, "Startup download reconciliation failed") }
+        }
+        // Unpack and prepare yt-dlp + FFmpeg runtimes asynchronously off main thread
+        appScope.launch {
+            runCatching { extractionAdapter.ensureInitialized() }
+                .onFailure { Timber.w(it, "Async extraction runtime initialization failed") }
         }
     }
 }

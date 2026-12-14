@@ -13,7 +13,6 @@ import dev.renomerx.fsx.core.provider.CatalogMetadataSource
 import dev.renomerx.fsx.core.provider.CompositeTrackResolver
 import dev.renomerx.fsx.core.provider.FsxPrecisionMusicEngine
 import dev.renomerx.fsx.core.provider.MusicProvider
-import dev.renomerx.fsx.core.provider.NoBundledExtractionRuntime
 import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
 import dev.renomerx.fsx.core.provider.ProviderRegistry
 import dev.renomerx.fsx.core.provider.ProviderType
@@ -38,11 +37,6 @@ object ProviderRegistryModule {
     @Singleton
     fun provideRuntimeProviderPreferencesHolder(): RuntimeProviderPreferencesHolder =
         RuntimeProviderPreferencesHolder()
-
-    @Provides
-    @Singleton
-    fun providePermittedExtractionAdapter(): PermittedExtractionAdapter =
-        NoBundledExtractionRuntime
 
     @Provides
     @Singleton

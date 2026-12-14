@@ -34,6 +34,7 @@ truth             = "1.4.4"
 leakcanary        = "2.14"
 accompanist       = "0.36.0"
 jump3r            = "1.0.5"
+youtubedlAndroid  = "0.18.1"
 
 [libraries]
 kotlin-stdlib                   = { module = "org.jetbrains.kotlin:kotlin-stdlib",                         version.ref = "kotlin"          }
@@ -80,6 +81,7 @@ media3-session                  = { module = "androidx.media3:media3-session",  
 media3-ui                       = { module = "androidx.media3:media3-ui",                                   version.ref = "media3"          }
 media3-common                   = { module = "androidx.media3:media3-common",                               version.ref = "media3"          }
 media3-extractor                = { module = "androidx.media3:media3-extractor",                            version.ref = "media3"          }
+media3-datasource-okhttp        = { module = "androidx.media3:media3-datasource-okhttp",                    version.ref = "media3"          }
 coil-compose                    = { module = "io.coil-kt.coil3:coil-compose",                               version.ref = "coil"            }
 coil-network                    = { module = "io.coil-kt.coil3:coil-network-okhttp",                        version.ref = "coil"            }
 ktor-client-core                = { module = "io.ktor:ktor-client-core",                                    version.ref = "ktor"            }
@@ -99,6 +101,8 @@ truth                           = { module = "com.google.truth:truth",          
 leakcanary                      = { module = "com.squareup.leakcanary:leakcanary-android",                  version.ref = "leakcanary"      }
 accompanist-permissions         = { module = "com.google.accompanist:accompanist-permissions",              version.ref = "accompanist"     }
 jump3r                          = { module = "de.sciss:jump3r",                                               version.ref = "jump3r"          }
+youtubedl-android-library       = { module = "io.github.junkfood02.youtubedl-android:library",              version.ref = "youtubedlAndroid" }
+youtubedl-android-ffmpeg        = { module = "io.github.junkfood02.youtubedl-android:ffmpeg",               version.ref = "youtubedlAndroid" }
 
 [bundles]
 compose = [

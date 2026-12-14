@@ -20,6 +20,15 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+            isUniversalApk = false
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled     = false
@@ -50,6 +59,7 @@ android {
 
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+        jniLibs { useLegacyPackaging = true }
     }
 }
 
@@ -61,6 +71,7 @@ dependencies {
     implementation(project(":core:core-datastore"))
     implementation(project(":core:core-media"))
     implementation(project(":core:core-provider"))
+    implementation(project(":core:core-extractor"))
     implementation(project(":core:core-scanner"))
     implementation(project(":core:core-search"))
     implementation(project(":feature:feature-home"))
