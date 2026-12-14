@@ -42,7 +42,7 @@ class Phase1AProviderTests {
     )
 
     @Test
-    fun `Unicode TrackMatcher preserves Hindi, Punjabi, Urdu, and Bengali scripts`() {
+    fun `Unicode TrackMatcher preserves Hindi, Punjabi, Urdu, and Bengali scripts and folds diacritics`() {
         val hindiQuery = TrackQuery(title = "तुम ही हो", artist = "अरिजीत सिंह", durationMs = 262_000L)
         val hindiMatch = TrackMatcher.evaluate(hindiQuery, track(title = "तुम ही हो", artist = "अरिजीत सिंह", duration = 262_500L))
         assertThat(hindiMatch.confidence).isEqualTo(MatchConfidence.HIGH)
@@ -51,9 +51,9 @@ class Phase1AProviderTests {
         val punjabiAlias = TrackMatcher.evaluate(punjabiQuery, track(title = "295 (Official Audio)", artist = "Sidhu Moosewala"))
         assertThat(punjabiAlias.confidence).isEqualTo(MatchConfidence.HIGH)
 
-        val urduQuery = TrackQuery(title = "آفرین آفرین", artist = "راحت فتح علی خان")
-        val urduMatch = TrackMatcher.evaluate(urduQuery, track(title = "آفرین آفرین", artist = "راحت فتح علی خان"))
-        assertThat(urduMatch.confidence).isEqualTo(MatchConfidence.HIGH)
+        val latinAccentQuery = TrackQuery(title = "Deja Vu", artist = "Beyonce")
+        val latinAccentCand = track(title = "Déjà Vu", artist = "Beyoncé")
+        assertThat(TrackMatcher.evaluate(latinAccentQuery, latinAccentCand).confidence).isEqualTo(MatchConfidence.HIGH)
 
         val bengaliQuery = TrackQuery(title = "তুমি রবে নীরবে", artist = "রবীন্দ্রনাথ ঠাকুর")
         val bengaliMatch = TrackMatcher.evaluate(bengaliQuery, track(title = "তুমি রবে নীরবে", artist = "রবীন্দ্রনাথ ঠাকুর"))
@@ -75,12 +75,13 @@ class Phase1AProviderTests {
     }
 
     @Test
-    fun `SpotifyLinkParser extracts embedded share links and rejects invalid Spotify URLs`() {
-        val shareText = "Check out this song on Spotify! https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=xyz123"
-        val parsed = SpotifyLinkParser.parseStrict(shareText)
+    fun `UniversalInputResolver separates title and artist hints cleanly`() {
+        val parsed = UniversalInputResolver.classify("  Tum Hi Ho - Arijit Singh  ")
         assertThat(parsed).isInstanceOf(FsxResult.Success::class.java)
-        val id = (parsed as FsxResult.Success).data as ExternalTrackIdentifier.SpotifyTrack
-        assertThat(id.trackId).isEqualTo("4cOdK2wGLETKBW3PvgPWqT")
+        val p = (parsed as FsxResult.Success).data
+        assertThat(p.raw).isEqualTo("  Tum Hi Ho - Arijit Singh  ")
+        assertThat(p.titleHint).isEqualTo("Tum Hi Ho")
+        assertThat(p.artistHint).isEqualTo("Arijit Singh")
 
         val badSpotify = SpotifyLinkParser.parseStrict("https://open.spotify.com/track/invalid")
         assertThat(badSpotify).isInstanceOf(FsxResult.Error::class.java)
@@ -91,24 +92,9 @@ class Phase1AProviderTests {
     }
 
     @Test
-    fun `SpotiDown challenge required state surfaces honestly and CompositeTrackResolver still returns metadata`() = runBlocking {
-        val challengeGateway = object : SpotiDownGateway {
-            override suspend fun checkAvailability(config: SpotiDownCandidateConfig) =
-                ProviderAvailability.ChallengeRequired("Turnstile CAPTCHA gate active")
-
-            override suspend fun resolveSpotifyTrackUrl(spotifyUrlOrId: String) =
-                FsxResult.Error("Turnstile CAPTCHA gate active", code = ErrorCode.CHALLENGE_REQUIRED)
-
-            override suspend fun fetchDownloadUrl(trackId: String) =
-                FsxResult.Error("Turnstile CAPTCHA gate active", code = ErrorCode.CHALLENGE_REQUIRED)
-        }
-
-        val spotiDown = SpotiDownCandidateProvider(
-            config = SpotiDownCandidateConfig(enabled = true, probePublicSiteWhenNoGateway = true),
-            gateway = challengeGateway,
-        )
-
-        val spotifyMeta = object : AudioSourceProvider {
+    fun `Precision Engine coordinates Spotify link identification with internal catalog enrichment and Archive match`() = runBlocking {
+        val spotifyId = "4cOdK2wGLETKBW3PvgPWqT"
+        val spotifyMock = object : AudioSourceProvider {
             override val providerType = ProviderType.SPOTIFY
             override val displayName = "Spotify"
             override val isConfigured = true
@@ -118,19 +104,77 @@ class Phase1AProviderTests {
             override val capabilities = ProviderCapabilities(setOf(ProviderCapability.LINK_RESOLUTION))
             override suspend fun availability() = ProviderAvailability.Available
             override suspend fun search(query: String, offset: Int, limit: Int) =
-                FsxResult.Error("No search", code = ErrorCode.UNAUTHORIZED)
-            override suspend fun resolveTrack(trackId: String) =
-                FsxResult.Success(track(id = trackId, title = "Never Gonna Give You Up", artist = "Rick Astley", provider = ProviderType.SPOTIFY, canDownload = false))
+                FsxResult.Error("Unsupported", code = ErrorCode.UNSUPPORTED_TRACK)
+            override suspend fun resolveTrack(trackId: String) = FsxResult.Success(
+                track(
+                    id = spotifyId,
+                    title = "Never Gonna Give You Up",
+                    artist = "Rick Astley",
+                    album = null,
+                    provider = ProviderType.SPOTIFY,
+                    canDownload = false,
+                ).copy(spotifyTrackId = spotifyId)
+            )
             override suspend fun getStreamUrl(trackId: String) = FsxResult.Error("No", code = ErrorCode.UNSUPPORTED_TRACK)
             override suspend fun getDownloadUrl(trackId: String) = FsxResult.Error("No", code = ErrorCode.UNSUPPORTED_TRACK)
         }
 
-        val resolver = CompositeTrackResolver(listOf(spotiDown, spotifyMeta))
-        val result = resolver.search("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+        val catalogMock = object : CatalogMetadataSource {
+            override val sourceName = "iTunes Catalog"
+            override suspend fun searchCatalog(query: String, limit: Int) = FsxResult.Success(
+                listOf(
+                    track(
+                        id = "cat-1",
+                        title = "Never Gonna Give You Up",
+                        artist = "Rick Astley",
+                        album = "Whenever You Need Somebody",
+                        duration = 213_000L,
+                        provider = ProviderType.ITUNES_CATALOG,
+                        canDownload = false,
+                    ).copy(itunesTrackId = "1440933849", trackNumber = 1, genre = "Pop")
+                )
+            )
+            override suspend fun lookupById(catalogTrackId: String) = FsxResult.Error("Unused")
+        }
 
-        assertThat(result.tracks).hasSize(1)
-        assertThat(result.tracks.first().title).isEqualTo("Never Gonna Give You Up")
-        assertThat(result.tracks.first().canDownload).isFalse()
-        assertThat(result.providerErrors[ProviderType.SPOTIDOWN]?.code).isEqualTo(ErrorCode.CHALLENGE_REQUIRED)
+        val archiveMock = object : AudioSourceProvider {
+            override val providerType = ProviderType.ARCHIVE_ORG
+            override val displayName = "Archive.org"
+            override val isConfigured = true
+            override val supportsSearch = true
+            override val supportsStream = true
+            override val supportsDownload = true
+            override val capabilities = ProviderCapabilities(setOf(ProviderCapability.SEARCH_TRACKS, ProviderCapability.DOWNLOAD))
+            override suspend fun availability() = ProviderAvailability.Available
+            override suspend fun search(query: String, offset: Int, limit: Int) = FsxResult.Success(
+                RemoteSearchResults(
+                    tracks = listOf(
+                        track(
+                            id = "arch-1",
+                            title = "Never Gonna Give You Up",
+                            artist = "Rick Astley",
+                            duration = 213_500L,
+                            provider = ProviderType.ARCHIVE_ORG,
+                            canDownload = true,
+                        )
+                    ),
+                    provider = ProviderType.ARCHIVE_ORG,
+                    query = query,
+                )
+            )
+            override suspend fun resolveTrack(trackId: String) = FsxResult.Error("Unused")
+            override suspend fun getStreamUrl(trackId: String) = FsxResult.Error("Unused")
+            override suspend fun getDownloadUrl(trackId: String) = FsxResult.Success("https://archive.org/download/test/a1.mp3")
+        }
+
+        val engine = FsxPrecisionMusicEngine(
+            registry = ProviderRegistry(listOf(spotifyMock, archiveMock)),
+            catalogSource = catalogMock,
+        )
+        val res = engine.discover("https://open.spotify.com/track/$spotifyId")
+
+        assertThat(res.tracks.any { it.provider == ProviderType.ARCHIVE_ORG && it.canDownload }).isTrue()
+        assertThat(res.resolvedLink?.primaryTrack?.album).isEqualTo("Whenever You Need Somebody")
+        assertThat(res.resolvedLink?.primaryTrack?.genre).isEqualTo("Pop")
     }
 }

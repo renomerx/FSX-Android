@@ -1,24 +1,22 @@
 package dev.renomerx.fsx
 
 import com.google.common.truth.Truth.assertThat
-import dev.renomerx.fsx.core.common.result.ErrorCode
 import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.provider.CompositeTrackResolver
-import dev.renomerx.fsx.core.provider.ProviderAvailability
+import dev.renomerx.fsx.core.provider.FsxEngineMode
 import dev.renomerx.fsx.core.provider.ProviderRegistry
 import dev.renomerx.fsx.core.provider.ProviderType
-import dev.renomerx.fsx.core.provider.SpotiDownCandidateConfig
-import dev.renomerx.fsx.core.provider.SpotiDownCandidateProvider
 import dev.renomerx.fsx.core.scanner.download.AudioFormatValidator
 import dev.renomerx.fsx.core.scanner.metadata.AudioMetadataEngine
+import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingEngine
+import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingMode
 import dev.renomerx.fsx.core.scanner.metadata.AudioTagData
 import dev.renomerx.fsx.core.scanner.metadata.EmbeddedArtwork
 import dev.renomerx.fsx.core.scanner.metadata.MetadataMerger
 import dev.renomerx.fsx.provider.archive.InternetArchiveProvider
+import dev.renomerx.fsx.provider.direct.DirectAudioUrlProvider
 import dev.renomerx.fsx.provider.itunes.ItunesMetadataProvider
 import dev.renomerx.fsx.provider.jamendo.JamendoProvider
-import dev.renomerx.fsx.provider.spotidown.DirectAudioUrlProvider
-import dev.renomerx.fsx.provider.spotidown.HttpSpotiDownGateway
 import dev.renomerx.fsx.provider.spotifymeta.SpotifyMetadataProvider
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Test
@@ -35,49 +33,53 @@ class LiveAcquisitionIntegrationTest {
 
     @Test
     @EnabledIfSystemProperty(named = "fsx.live.tests", matches = "true")
-    fun `live end-to-end Spotify link resolution, multilingual search, SpotiDown challenge detection, and real Archive download`() = runBlocking {
-        val spotiDownGateway = HttpSpotiDownGateway {
-            SpotiDownCandidateConfig(enabled = true, probePublicSiteWhenNoGateway = true)
-        }
-        val spotiDown = SpotiDownCandidateProvider(
-            configProvider = { SpotiDownCandidateConfig(enabled = true, probePublicSiteWhenNoGateway = true) },
-            gateway = spotiDownGateway,
-        )
+    fun `live end-to-end Precision Engine Spotify link, Unicode search, Archive download, and metadata verification`() = runBlocking {
         val spotify = SpotifyMetadataProvider()
-        val itunes = ItunesMetadataProvider()
+        val itunesCatalog = ItunesMetadataProvider()
         val archive = InternetArchiveProvider()
         val jamendo = JamendoProvider()
         val direct = DirectAudioUrlProvider()
 
-        val registry = ProviderRegistry(listOf(spotiDown, spotify, archive, jamendo, itunes, direct))
-        val resolver = CompositeTrackResolver(registry)
+        val registry = ProviderRegistry(listOf(spotify, archive, jamendo, direct))
+        val resolver = CompositeTrackResolver(registry = registry, catalogSource = itunesCatalog)
 
-        // 1. SpotiDown public probe honestly detects Turnstile challenge without bypassing
-        val sdAvail = spotiDown.availability()
-        assertThat(sdAvail).isInstanceOf(ProviderAvailability.ChallengeRequired::class.java)
-
-        // 2. Live Spotify link identification + iTunes enrichment
+        // 1. Live Spotify link identification + internal iTunes catalog enrichment (no preview leaked)
         val spotifyResult = resolver.search("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
         assertThat(spotifyResult.tracks).isNotEmpty()
         val identified = spotifyResult.tracks.first()
         assertThat(identified.title).contains("Never Gonna Give You Up")
         assertThat(identified.artist).contains("Rick Astley")
         assertThat(identified.artworkUrl).startsWith("https://")
-        assertThat(spotifyResult.providerErrors[ProviderType.SPOTIDOWN]?.code).isEqualTo(ErrorCode.CHALLENGE_REQUIRED)
+        assertThat(identified.previewUrl).isNull()
+        assertThat(identified.isPreviewOnly).isFalse()
 
-        // 3. Live multilingual title search (Hindi Unicode) via iTunes catalog
-        val hindiSearch = resolver.search("तुम ही हो Arijit Singh", listOf(ProviderType.ITUNES))
+        // 2. Live multilingual Unicode query preservation + multi-word Hindi catalog search
+        val unicodeSearch = resolver.search("तुम ही हो")
+        assertThat(unicodeSearch.tracks).isNotEmpty()
+        assertThat(unicodeSearch.tracks.first().previewUrl).isNull()
+
+        val hindiSearch = resolver.search("Tum Hi Ho Arijit Singh")
         assertThat(hindiSearch.tracks).isNotEmpty()
         assertThat(hindiSearch.tracks.first().artist).contains("Arijit")
+        val catalogTracks = hindiSearch.tracks.filter { it.provider == ProviderType.ITUNES_CATALOG }
+        assertThat(catalogTracks).isNotEmpty()
+        catalogTracks.forEach { catTrack ->
+            assertThat(catTrack.canDownload).isFalse()
+            assertThat(catTrack.previewUrl).isNull()
+            assertThat(catTrack.isPreviewOnly).isFalse()
+        }
 
-        // 4. Live Internet Archive search + real HTTPS audio download + validation + tagging + re-verification
-        val archiveSearch = resolver.search("kevin macleod ice flow", listOf(ProviderType.ARCHIVE_ORG))
+        // 3. Live Internet Archive search + HTTPS audio download + validation + processing + tagging + re-verification
+        val archiveSearch = resolver.search(
+            query = "kevin macleod ice flow",
+            providerFilter = listOf(ProviderType.ARCHIVE_ORG),
+            mode = FsxEngineMode.ARCHIVE_ORG_ONLY,
+        )
         assertThat(archiveSearch.tracks).isNotEmpty()
         val dlTrack = archiveSearch.tracks.first { it.canDownload && !it.downloadUrl.isNullOrBlank() }
         val dlUrl = dlTrack.downloadUrl!!
         assertThat(dlUrl).startsWith("https://")
 
-        // Stream first 256 KB or full small track to verify genuine audio bytes & container tagging
         val tempAudio = File(tempDir, "live_track.${dlTrack.fileFormat ?: "mp3"}")
         val conn = (URL(dlUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
@@ -94,7 +96,15 @@ class LiveAcquisitionIntegrationTest {
         assertThat(validated).isInstanceOf(FsxResult.Success::class.java)
         val fmt = (validated as FsxResult.Success).data
 
-        // Fetch cover artwork if available
+        val procRes = AudioProcessingEngine.processAudio(
+            jobId = "live-1",
+            inputFile = tempAudio,
+            inputExtension = fmt.extension,
+            inputMimeType = fmt.mimeType,
+            mode = AudioProcessingMode.PreserveOriginal,
+        )
+        assertThat(procRes).isInstanceOf(FsxResult.Success::class.java)
+
         var artBytes: ByteArray? = null
         dlTrack.artworkUrl?.let { artUrl ->
             runCatching {
@@ -126,9 +136,8 @@ class LiveAcquisitionIntegrationTest {
         assertThat(reInspected.tags.artist).isEqualTo(dlTrack.artist)
         assertThat(reInspected.technical.isPlayableStream).isTrue()
 
-        spotiDownGateway.close()
         spotify.close()
-        itunes.close()
+        itunesCatalog.close()
         archive.close()
         jamendo.close()
         direct.close()

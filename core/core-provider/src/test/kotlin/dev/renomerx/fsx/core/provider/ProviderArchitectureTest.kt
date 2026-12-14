@@ -16,7 +16,7 @@ class ProviderArchitectureTest {
         album: String? = "Hurry Up, We're Dreaming",
         duration: Long? = 243_000L,
         isrc: String? = null,
-        provider: ProviderType = ProviderType.JAMENDO,
+        provider: ProviderType = ProviderType.ARCHIVE_ORG,
         canDownload: Boolean = true,
         downloadUrl: String? = if (canDownload) "https://cdn.example.com/track.mp3" else null,
     ) = RemoteTrack(
@@ -85,15 +85,17 @@ class ProviderArchitectureTest {
     @Nested
     inner class SpotifyLinkParserTests {
         @Test
-        fun `parses canonical and intl Spotify track URLs and URIs`() {
+        fun `parses canonical intl short-link and URI formats`() {
             val url1 = SpotifyLinkParser.parse("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc123")
             val url2 = SpotifyLinkParser.parse("https://open.spotify.com/intl-de/track/4cOdK2wGLETKBW3PvgPWqT")
             val uri = SpotifyLinkParser.parse("spotify:track:4cOdK2wGLETKBW3PvgPWqT")
+            val shortLink = SpotifyLinkParser.parse("https://spotify.link/abc123XYZ")
 
             assertThat(url1).isInstanceOf(ExternalTrackIdentifier.SpotifyTrack::class.java)
             assertThat((url1 as ExternalTrackIdentifier.SpotifyTrack).trackId).isEqualTo("4cOdK2wGLETKBW3PvgPWqT")
             assertThat((url2 as ExternalTrackIdentifier.SpotifyTrack).trackId).isEqualTo("4cOdK2wGLETKBW3PvgPWqT")
             assertThat((uri as ExternalTrackIdentifier.SpotifyTrack).trackId).isEqualTo("4cOdK2wGLETKBW3PvgPWqT")
+            assertThat(shortLink).isInstanceOf(ExternalTrackIdentifier.SpotifyShortLink::class.java)
         }
 
         @Test
@@ -122,13 +124,17 @@ class ProviderArchitectureTest {
         }
 
         @Test
-        fun `rejects unexpected remix live cover and slowed versions`() {
+        fun `rejects 30s preview clips and unexpected remix live cover slowed versions`() {
             val query = TrackQuery(title = "Midnight City", artist = "M83", durationMs = 243_000L)
+            val previewFlagged = sampleTrack(title = "Midnight City", artist = "M83", duration = 29_000L).copy(isPreviewOnly = true)
+            val previewLength = sampleTrack(title = "Midnight City", artist = "M83", duration = 30_000L)
             val remix = sampleTrack(title = "Midnight City (Slowed + Reverb Remix)", artist = "M83")
             val live = sampleTrack(title = "Midnight City (Live at Coachella)", artist = "M83")
             val karaoke = sampleTrack(title = "Midnight City (Karaoke Instrumental)", artist = "Cover Band")
             val official = sampleTrack(title = "Midnight City (Official Audio)", artist = "M83", duration = 244_000L)
 
+            assertThat(TrackMatcher.evaluate(query, previewFlagged).confidence).isEqualTo(MatchConfidence.REJECTED)
+            assertThat(TrackMatcher.evaluate(query, previewLength).confidence).isEqualTo(MatchConfidence.REJECTED)
             assertThat(TrackMatcher.evaluate(query, remix).confidence).isEqualTo(MatchConfidence.REJECTED)
             assertThat(TrackMatcher.evaluate(query, live).confidence).isEqualTo(MatchConfidence.REJECTED)
             assertThat(TrackMatcher.evaluate(query, karaoke).confidence).isEqualTo(MatchConfidence.REJECTED)
@@ -138,7 +144,7 @@ class ProviderArchitectureTest {
         @Test
         fun `flags large duration divergence as CANDIDATE_UNCERTAIN`() {
             val query = TrackQuery(title = "Midnight City", artist = "M83", durationMs = 243_000L)
-            val longSnippet = sampleTrack(title = "Midnight City", artist = "M83", duration = 45_000L)
+            val longSnippet = sampleTrack(title = "Midnight City", artist = "M83", duration = 60_000L)
 
             val result = TrackMatcher.evaluate(query, longSnippet)
             assertThat(result.confidence).isEqualTo(MatchConfidence.CANDIDATE_UNCERTAIN)
@@ -146,107 +152,70 @@ class ProviderArchitectureTest {
     }
 
     @Nested
-    inner class RegistryAndResolverTests {
+    inner class RegistryAndPrecisionEngineTests {
         @Test
         fun `respects priority ordering enablement and failure cooldown`() = runBlocking {
             var now = 1_000L
+            val archive = FakeMusicProvider(ProviderType.ARCHIVE_ORG, "Archive.org")
             val jamendo = FakeMusicProvider(ProviderType.JAMENDO, "Jamendo")
-            val soundcloud = FakeMusicProvider(ProviderType.SOUNDCLOUD, "SoundCloud")
 
             val registry = ProviderRegistry(
-                providers = listOf(soundcloud, jamendo),
-                initialPriorityOrder = listOf(ProviderType.JAMENDO, ProviderType.SOUNDCLOUD),
+                providers = listOf(jamendo, archive),
+                initialPriorityOrder = listOf(ProviderType.ARCHIVE_ORG, ProviderType.JAMENDO),
                 clockMs = { now },
             )
 
             assertThat(registry.resolveDownloadProviders().map { it.providerType })
-                .containsExactly(ProviderType.JAMENDO, ProviderType.SOUNDCLOUD)
+                .containsExactly(ProviderType.ARCHIVE_ORG, ProviderType.JAMENDO)
                 .inOrder()
 
-            registry.setProviderEnabled(ProviderType.JAMENDO, false)
+            registry.setProviderEnabled(ProviderType.ARCHIVE_ORG, false)
             assertThat(registry.resolveDownloadProviders().map { it.providerType })
-                .containsExactly(ProviderType.SOUNDCLOUD)
+                .containsExactly(ProviderType.JAMENDO)
 
-            registry.setProviderEnabled(ProviderType.JAMENDO, true)
-            registry.reportFailure(ProviderType.SOUNDCLOUD, ErrorCode.RATE_LIMITED, "429", retryAfterSeconds = 30)
-            val scAvailability = registry.getAvailability(ProviderType.SOUNDCLOUD)
-            assertThat(scAvailability).isInstanceOf(ProviderAvailability.RateLimited::class.java)
+            registry.setProviderEnabled(ProviderType.ARCHIVE_ORG, true)
+            registry.reportFailure(ProviderType.JAMENDO, ErrorCode.RATE_LIMITED, "429", retryAfterSeconds = 30)
+            val jAvailability = registry.getAvailability(ProviderType.JAMENDO)
+            assertThat(jAvailability).isInstanceOf(ProviderAvailability.RateLimited::class.java)
 
             now += 31_000L
-            assertThat(registry.getAvailability(ProviderType.SOUNDCLOUD)).isEqualTo(ProviderAvailability.Available)
+            assertThat(registry.getAvailability(ProviderType.JAMENDO)).isEqualTo(ProviderAvailability.Available)
         }
 
         @Test
-        fun `CompositeTrackResolver isolates failing provider and falls back to working provider`() = runBlocking {
+        fun `Precision Engine isolates failing provider and falls back to working open source`() = runBlocking {
             val brokenProvider = FakeMusicProvider(
-                providerType = ProviderType.SOUNDCLOUD,
+                providerType = ProviderType.JAMENDO,
                 displayName = "Broken",
                 searchHandler = { FsxResult.Error("Service down", code = ErrorCode.PROVIDER_UNAVAILABLE) },
             )
             val workingProvider = FakeMusicProvider(
-                providerType = ProviderType.JAMENDO,
-                displayName = "Jamendo",
+                providerType = ProviderType.ARCHIVE_ORG,
+                displayName = "Archive.org",
                 searchHandler = {
                     FsxResult.Success(
                         RemoteSearchResults(
-                            tracks = listOf(sampleTrack(id = "j1", provider = ProviderType.JAMENDO)),
-                            provider = ProviderType.JAMENDO,
+                            tracks = listOf(sampleTrack(id = "a1", provider = ProviderType.ARCHIVE_ORG)),
+                            provider = ProviderType.ARCHIVE_ORG,
                             query = it,
                         )
                     )
                 },
             )
-            val resolver = CompositeTrackResolver(listOf(brokenProvider, workingProvider))
-            val result = resolver.search("Midnight City")
+            val engine = FsxPrecisionMusicEngine(ProviderRegistry(listOf(brokenProvider, workingProvider)))
+            val result = engine.discover("Midnight City")
 
             assertThat(result.tracks).hasSize(1)
-            assertThat(result.tracks.first().id).isEqualTo("j1")
-            assertThat(result.providerErrors).containsKey(ProviderType.SOUNDCLOUD)
-        }
-    }
-
-    @Nested
-    inner class SpotiDownBoundaryTests {
-        @Test
-        fun `SpotiDownCandidateProvider is disabled by default and never crashes app`() = runBlocking {
-            val provider = SpotiDownCandidateProvider()
-            assertThat(provider.isConfigured).isFalse()
-            assertThat(provider.availability()).isInstanceOf(ProviderAvailability.FeatureFlaggedOff::class.java)
-
-            val res = provider.resolveIdentifier(
-                ExternalTrackIdentifier.SpotifyTrack("4cOdK2wGLETKBW3PvgPWqT", "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
-            )
-            assertThat(res).isInstanceOf(FsxResult.Error::class.java)
-            assertThat((res as FsxResult.Error).code).isEqualTo(ErrorCode.PROVIDER_UNAVAILABLE)
+            assertThat(result.tracks.first().id).isEqualTo("a1")
+            assertThat(result.providerErrors).containsKey(ProviderType.JAMENDO)
         }
 
         @Test
-        fun `SpotiDownCandidateProvider resolves via injected mock gateway when enabled and rejects http URLs`() = runBlocking {
-            val mockGateway = object : SpotiDownGateway {
-                override suspend fun resolveSpotifyTrackUrl(spotifyUrlOrId: String) =
-                    FsxResult.Success(sampleTrack(id = "sd1", provider = ProviderType.SPOTIDOWN))
-
-                override suspend fun fetchDownloadUrl(trackId: String) =
-                    FsxResult.Success("http://insecure.example.com/file.mp3")
-            }
-
-            val provider = SpotiDownCandidateProvider(
-                config = SpotiDownCandidateConfig(
-                    enabled = true,
-                    authorizedEndpointBaseUrl = "https://authorized-gateway.example.org",
-                ),
-                gateway = mockGateway,
-            )
-
-            assertThat(provider.availability()).isEqualTo(ProviderAvailability.Available)
-            val trackRes = provider.resolveIdentifier(
-                ExternalTrackIdentifier.SpotifyTrack("4cOdK2wGLETKBW3PvgPWqT", "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
-            )
-            assertThat(trackRes).isInstanceOf(FsxResult.Success::class.java)
-
-            val dlRes = provider.getDownloadUrl("sd1")
-            assertThat(dlRes).isInstanceOf(FsxResult.Error::class.java)
-            assertThat((dlRes as FsxResult.Error).code).isEqualTo(ErrorCode.INVALID_URL)
+        fun `legacy SPOTIDOWN preference migrates cleanly to FSX_PRECISION`() {
+            assertThat(ProviderType.fromStoredName("SPOTIDOWN")).isEqualTo(ProviderType.FSX_PRECISION)
+            assertThat(ProviderType.fromStoredName("ITUNES")).isEqualTo(ProviderType.ITUNES_CATALOG)
+            assertThat(NoBundledExtractionRuntime.capabilityStatus())
+                .isInstanceOf(ExtractionCapabilityStatus.Unavailable::class.java)
         }
     }
 }

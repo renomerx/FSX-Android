@@ -18,36 +18,36 @@ import java.io.File
 class FsxDatabaseMigrationContractTest {
 
     @Test
-    fun `FsxDatabase is on version 4 with exportSchema enabled`() {
+    fun `FsxDatabase is on version 5 with exportSchema enabled`() {
         val schemaDir = listOf(
             File("schemas/dev.renomerx.fsx.core.database.FsxDatabase"),
             File("core/core-database/schemas/dev.renomerx.fsx.core.database.FsxDatabase"),
         ).first { it.exists() }
-        val v4File = File(schemaDir, "4.json")
-        assertThat(v4File.exists()).isTrue()
+        val v5File = File(schemaDir, "5.json")
+        assertThat(v5File.exists()).isTrue()
 
-        val root = Json.parseToJsonElement(v4File.readText()).jsonObject
+        val root = Json.parseToJsonElement(v5File.readText()).jsonObject
         val dbVersion = root["database"]!!.jsonObject["version"]!!.jsonPrimitive.int
-        assertThat(dbVersion).isEqualTo(4)
+        assertThat(dbVersion).isEqualTo(5)
 
         val dbSource = File("src/main/kotlin/dev/renomerx/fsx/core/database/FsxDatabase.kt")
             .takeIf { it.exists() }
             ?: File("core/core-database/src/main/kotlin/dev/renomerx/fsx/core/database/FsxDatabase.kt")
         val sourceText = dbSource.readText()
-        assertThat(sourceText).contains("version = 4")
+        assertThat(sourceText).contains("version = 5")
         assertThat(sourceText).contains("exportSchema = true")
     }
 
     @Test
-    fun `FsxDatabaseMigrations covers contiguous v1 to v4 path`() {
+    fun `FsxDatabaseMigrations covers contiguous v1 to v5 path`() {
         val migrations = FsxDatabaseMigrations.ALL_MIGRATIONS
         assertThat(migrations.map { it.startVersion to it.endVersion })
-            .containsExactly(1 to 2, 2 to 3, 3 to 4)
+            .containsExactly(1 to 2, 2 to 3, 3 to 4, 4 to 5)
             .inOrder()
     }
 
     @Test
-    fun `FsxDatabase source no longer uses fallbackToDestructiveMigration`() {
+    fun `FsxDatabase source never uses fallbackToDestructiveMigration`() {
         val dbSource = File("src/main/kotlin/dev/renomerx/fsx/core/database/FsxDatabase.kt")
             .takeIf { it.exists() }
             ?: File("core/core-database/src/main/kotlin/dev/renomerx/fsx/core/database/FsxDatabase.kt")
@@ -106,7 +106,22 @@ class FsxDatabaseMigrationContractTest {
     }
 
     @Test
-    fun `exported Room schemas exist for versions 1, 2, 3, and 4`() {
+    fun `MIGRATION_4_5 adds audio processing columns non-destructively`() {
+        val db = mockk<SupportSQLiteDatabase>(relaxed = true)
+        FsxDatabaseMigrations.MIGRATION_4_5.migrate(db)
+
+        verify {
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `processing_mode` TEXT")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `target_mp3_bitrate_kbps` INTEGER")
+            db.execSQL("ALTER TABLE `download_jobs` ADD COLUMN `processing_summary` TEXT")
+        }
+        verify(exactly = 0) {
+            db.execSQL(match<String> { it.contains("DROP TABLE", ignoreCase = true) })
+        }
+    }
+
+    @Test
+    fun `exported Room schemas exist for versions 1 through 5`() {
         val schemaDir = listOf(
             File("schemas/dev.renomerx.fsx.core.database.FsxDatabase"),
             File("core/core-database/schemas/dev.renomerx.fsx.core.database.FsxDatabase"),
@@ -116,5 +131,6 @@ class FsxDatabaseMigrationContractTest {
         assertThat(File(schemaDir, "2.json").exists()).isTrue()
         assertThat(File(schemaDir, "3.json").exists()).isTrue()
         assertThat(File(schemaDir, "4.json").exists()).isTrue()
+        assertThat(File(schemaDir, "5.json").exists()).isTrue()
     }
 }
