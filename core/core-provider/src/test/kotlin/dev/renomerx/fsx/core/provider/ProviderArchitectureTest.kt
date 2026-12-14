@@ -217,5 +217,39 @@ class ProviderArchitectureTest {
             assertThat(NoBundledExtractionRuntime.capabilityStatus())
                 .isInstanceOf(ExtractionCapabilityStatus.Unavailable::class.java)
         }
+
+        @Test
+        fun `SupportedMediaUrl routes YouTube and SoundCloud links into extractor adapter rather than direct audio`() = runBlocking {
+            val ytUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            val classified = SpotifyLinkParser.parse(ytUrl)
+            assertThat(classified).isInstanceOf(ExternalTrackIdentifier.SupportedMediaUrl::class.java)
+            assertThat((classified as ExternalTrackIdentifier.SupportedMediaUrl).platform).isEqualTo("YouTube")
+
+            val fakeExtractor = object : PermittedExtractionAdapter {
+                override fun capabilityStatus() = ExtractionCapabilityStatus.Available("yt-dlp", "2026.01.01")
+                override suspend fun resolvePermittedTrack(canonical: CanonicalRecording) = FsxResult.Success(emptyList<RemoteTrack>())
+                override suspend fun resolveMediaUrl(url: String) = FsxResult.Success(
+                    sampleTrack(id = "ytdlp:dQw4w9WgXcQ", provider = ProviderType.EXTRACTOR).copy(
+                        title = "Never Gonna Give You Up",
+                        artist = "Rick Astley",
+                        canStream = true,
+                        canDownload = true,
+                        supportsOnlinePlayback = true,
+                        extractorTargetUrl = url,
+                        sourcePlatform = "YouTube",
+                        resolutionState = TrackResolutionState.DOWNLOAD_READY,
+                    )
+                )
+            }
+            val engine = FsxPrecisionMusicEngine(
+                registry = ProviderRegistry(emptyList()),
+                extractionAdapter = fakeExtractor,
+            )
+            val res = engine.discover(ytUrl)
+            assertThat(res.tracks).hasSize(1)
+            assertThat(res.tracks.first().provider).isEqualTo(ProviderType.EXTRACTOR)
+            assertThat(res.tracks.first().supportsOnlinePlayback).isTrue()
+            assertThat(res.resolvedLink?.authorizedDownloadCandidates).hasSize(1)
+        }
     }
 }

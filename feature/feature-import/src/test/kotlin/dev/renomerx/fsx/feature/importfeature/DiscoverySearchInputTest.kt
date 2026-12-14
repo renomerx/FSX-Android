@@ -6,7 +6,9 @@ import dev.renomerx.fsx.core.datastore.AcquisitionMode
 import dev.renomerx.fsx.core.datastore.ArtworkQualityPreference
 import dev.renomerx.fsx.core.datastore.DuplicatePolicy
 import dev.renomerx.fsx.core.datastore.FsxPreferences
+import dev.renomerx.fsx.core.datastore.OnlinePlaybackQuality
 import dev.renomerx.fsx.core.datastore.PlayerThemePreference
+import dev.renomerx.fsx.core.datastore.PreferredAudioContainer
 import dev.renomerx.fsx.core.datastore.ReplayGainMode
 import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
 import dev.renomerx.fsx.core.datastore.ViewMode
@@ -162,6 +164,17 @@ class DiscoverySearchInputTest {
         override suspend fun setProviderFallbackEnabled(enabled: Boolean) {}
         override val searchDebounceMs = flowOf(debounceMs)
         override suspend fun setSearchDebounceMs(ms: Long) {}
+        override val onlinePlaybackQuality = flowOf(OnlinePlaybackQuality.AUTO)
+        override suspend fun setOnlinePlaybackQuality(quality: OnlinePlaybackQuality) {}
+        override val wifiOnlyStreaming = flowOf(false)
+        override suspend fun setWifiOnlyStreaming(wifiOnly: Boolean) {}
+        override val playbackCacheMaxMb = flowOf(512)
+        override suspend fun setPlaybackCacheMaxMb(maxMb: Int) {}
+        override val preferredAudioContainer = flowOf(PreferredAudioContainer.ORIGINAL_BEST)
+        override suspend fun setPreferredAudioContainer(container: PreferredAudioContainer) {}
+        override val lastRuntimeUpdateAtMs = flowOf(0L)
+        override suspend fun setLastRuntimeUpdate(version: String, updatedAtMs: Long) {}
+        override val lastRuntimeUpdateVersion = flowOf("")
         override suspend fun migrateLegacyAcquisitionPreferences() {}
     }
 
