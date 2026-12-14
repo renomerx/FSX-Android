@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Download
@@ -91,6 +92,7 @@ import coil3.compose.AsyncImage
 import coil3.compose.rememberAsyncImagePainter
 import dev.renomerx.fsx.core.common.extensions.formatDuration
 import dev.renomerx.fsx.core.common.extensions.formatFileSize
+import dev.renomerx.fsx.core.model.RemoteTrackPlaybackRequest
 import dev.renomerx.fsx.core.model.Song
 import dev.renomerx.fsx.core.provider.AudioFormatOption
 import dev.renomerx.fsx.core.provider.MatchConfidence
@@ -103,12 +105,15 @@ import dev.renomerx.fsx.core.ui.theme.FsxColors
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DiscoveryScreen(
-    initialQuery     : String? = null,
-    onConsumeInitial : () -> Unit = {},
-    onPlaySong       : (Song) -> Unit = {},
-    onOpenDownloads  : () -> Unit = {},
-    onOpenSettings   : () -> Unit = {},
-    modifier         : Modifier = Modifier,
+    initialQuery      : String? = null,
+    onConsumeInitial  : () -> Unit = {},
+    onPlaySong        : (Song) -> Unit = {},
+    onPlayOnlineTrack : (RemoteTrackPlaybackRequest) -> Unit = {},
+    onAddRemoteNext   : (RemoteTrackPlaybackRequest) -> Unit = {},
+    onAddRemoteToQueue: (RemoteTrackPlaybackRequest) -> Unit = {},
+    onOpenDownloads   : () -> Unit = {},
+    onOpenSettings    : () -> Unit = {},
+    modifier          : Modifier = Modifier,
 ) {
     val viewModel: DiscoveryViewModel = hiltViewModel()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -250,6 +255,7 @@ fun DiscoveryScreen(
             }
             items(
                 listOf(
+                    ProviderType.EXTRACTOR to "YouTube / Media",
                     ProviderType.ARCHIVE_ORG to "Archive.org",
                     ProviderType.JAMENDO to "Jamendo",
                     ProviderType.DIRECT_URL to "Direct HTTPS",
@@ -275,6 +281,14 @@ fun DiscoveryScreen(
             jobs = jobs,
             activeJobs = activeJobs,
             onPlaySong = onPlaySong,
+            onPlayOrResolveTrack = { track ->
+                viewModel.playOrResolveOnline(
+                    track = track,
+                    onPlayOffline = onPlaySong,
+                    onPlayOnline = onPlayOnlineTrack,
+                )
+            },
+            findLocalSong = viewModel::findLocalMatchingSong,
             onOpenDownloads = onOpenDownloads,
             onOpenSettings = onOpenSettings,
             onOpenTrackDetails = viewModel::openTrackDetails,
@@ -298,8 +312,35 @@ fun DiscoveryScreen(
             TrackDetailsSheetContent(
                 details = details,
                 onSelectFormat = viewModel::selectFormatOption,
+                onPlayOnline = {
+                    val req = viewModel.buildPlaybackRequest(details.track, details.selectedFormat)
+                    if (req != null) {
+                        viewModel.closeTrackDetails()
+                        onPlayOnlineTrack(req)
+                    } else {
+                        viewModel.findAlternativeProviders()
+                    }
+                },
+                onAddNext = {
+                    viewModel.buildPlaybackRequest(details.track, details.selectedFormat)?.let { req ->
+                        onAddRemoteNext(req)
+                        viewModel.closeTrackDetails()
+                    }
+                },
+                onAddToQueue = {
+                    viewModel.buildPlaybackRequest(details.track, details.selectedFormat)?.let { req ->
+                        onAddRemoteToQueue(req)
+                        viewModel.closeTrackDetails()
+                    }
+                },
                 onDownload = { viewModel.downloadTrack(details.track, details.selectedFormat) },
                 onDownloadAlternative = { altTrack -> viewModel.downloadTrack(altTrack) },
+                onPlayAlternative = { altTrack ->
+                    viewModel.buildPlaybackRequest(altTrack)?.let { req ->
+                        viewModel.closeTrackDetails()
+                        onPlayOnlineTrack(req)
+                    }
+                },
                 onAttachAuthorizedUrl = { url -> viewModel.attachAuthorizedUrlToRecording(details.track, url) },
                 onPlayExisting = { song ->
                     viewModel.closeTrackDetails()
@@ -428,6 +469,8 @@ private fun DiscoveryResultsList(
     jobs: List<DownloadJob>,
     activeJobs: List<DownloadJob>,
     onPlaySong: (Song) -> Unit,
+    onPlayOrResolveTrack: (RemoteTrack) -> Unit,
+    findLocalSong: (RemoteTrack) -> Song?,
     onOpenDownloads: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenTrackDetails: (RemoteTrack) -> Unit,
@@ -504,11 +547,17 @@ private fun DiscoveryResultsList(
             item(key = "remote_hdr") { SectionHeader("Results (${uiState.remoteResults.size})") }
             items(uiState.remoteResults, key = { "${it.provider}:${it.id}" }) { track ->
                 val matchingJob = jobsByTrack["${track.provider.name}:${track.id}"]
+                val localSong = findLocalSong(track)
                 RemoteTrackRow(
                     track = track,
                     matchingJob = matchingJob,
+                    localSong = localSong,
+                    isResolvingAction = uiState.resolvingTrackId == track.id,
                     onClick = { onOpenTrackDetails(track) },
-                    onDownload = { onDownloadTrack(track) },
+                    onPlay = { onPlayOrResolveTrack(track) },
+                    onDownload = {
+                        if (localSong != null) onPlaySong(localSong) else onDownloadTrack(track)
+                    },
                     onOpen = { onOpenTrackDetails(track) },
                 )
             }
@@ -523,11 +572,15 @@ private fun DiscoveryResultsList(
                 key = { "uncertain:${it.candidate.provider}:${it.candidate.id}" },
             ) { match ->
                 val matchingJob = jobsByTrack["${match.candidate.provider.name}:${match.candidate.id}"]
+                val localSong = findLocalSong(match.candidate)
                 RemoteTrackRow(
                     track = match.candidate,
                     matchingJob = matchingJob,
+                    localSong = localSong,
+                    isResolvingAction = uiState.resolvingTrackId == match.candidate.id,
                     uncertainReason = match.reasons.firstOrNull(),
                     onClick = { onOpenTrackDetails(match.candidate) },
+                    onPlay = { onPlayOrResolveTrack(match.candidate) },
                     onDownload = { onOpenTrackDetails(match.candidate) },
                     onOpen = { onOpenTrackDetails(match.candidate) },
                 )
@@ -586,8 +639,11 @@ private fun SectionHeader(title: String) {
 private fun RemoteTrackRow(
     track: RemoteTrack,
     matchingJob: DownloadJob?,
+    localSong: Song? = null,
+    isResolvingAction: Boolean = false,
     uncertainReason: String? = null,
     onClick: () -> Unit,
+    onPlay: () -> Unit,
     onDownload: () -> Unit,
     onOpen: () -> Unit,
 ) {
@@ -641,14 +697,18 @@ private fun RemoteTrackRow(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.padding(top = 3.dp),
             ) {
-                ProviderBadge(track.provider)
-                if (track.canDownload) {
+                ProviderBadge(track.provider, track.sourcePlatform)
+                if (localSong != null) {
+                    CapabilityBadge("SAVED OFFLINE", FsxColors.EmeraldBright)
+                } else if (track.canDownload) {
                     CapabilityBadge(
-                        track.fileFormat?.uppercase() ?: "AUDIO",
+                        track.streamFormatLabel ?: track.fileFormat?.uppercase() ?: "AUDIO",
                         FsxColors.EmeraldAccent,
                     )
+                } else if (track.supportsOnlinePlayback || track.canStream) {
+                    CapabilityBadge("STREAM", Color(0xFF64B5F6))
                 } else {
-                    CapabilityBadge("CATALOG", FsxColors.TextTertiary)
+                    CapabilityBadge("METADATA", FsxColors.TextTertiary)
                 }
                 if (track.recordingVersion != null && track.recordingVersion != "Original") {
                     CapabilityBadge(track.recordingVersion!!.uppercase(), Color(0xFF90CAF9))
@@ -660,7 +720,10 @@ private fun RemoteTrackRow(
                     CapabilityBadge("VERIFIED", FsxColors.Success)
                 }
                 if (matchingJob != null) {
-                    CapabilityBadge(matchingJob.status.label.uppercase(), FsxColors.EmeraldBright)
+                    val dlText = if (matchingJob.status == DownloadStatus.DOWNLOADING && matchingJob.bytesTotal > 0L) {
+                        "${(matchingJob.progress * 100).toInt()}%"
+                    } else matchingJob.status.label.uppercase()
+                    CapabilityBadge(dlText, FsxColors.EmeraldBright)
                 }
             }
             if (!uncertainReason.isNullOrBlank()) {
@@ -675,18 +738,38 @@ private fun RemoteTrackRow(
             }
         }
 
-        if (track.canDownload) {
-            IconButton(onClick = onDownload, modifier = Modifier.size(44.dp)) {
-                Icon(
-                    if (matchingJob?.status == DownloadStatus.COMPLETED) Icons.Filled.CheckCircle else Icons.Filled.Download,
-                    "Download",
-                    tint = FsxColors.EmeraldAccent,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+        if (isResolvingAction) {
+            CircularProgressIndicator(
+                modifier = Modifier.padding(end = 8.dp).size(20.dp),
+                color = FsxColors.EmeraldAccent,
+                strokeWidth = 2.dp,
+            )
         } else {
-            IconButton(onClick = onOpen, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Filled.Info, "Details & Audio Sources", tint = FsxColors.ControlInactive, modifier = Modifier.size(20.dp))
+            if (localSong != null || track.supportsOnlinePlayback || track.canStream || track.canDownload ||
+                track.provider == ProviderType.SPOTIFY || track.provider == ProviderType.ITUNES_CATALOG
+            ) {
+                IconButton(onClick = onPlay, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        Icons.Filled.PlayArrow,
+                        if (localSong != null) "Play Offline" else "Play Online",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            if (track.canDownload) {
+                IconButton(onClick = onDownload, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        if (localSong != null || matchingJob?.status == DownloadStatus.COMPLETED) Icons.Filled.CheckCircle else Icons.Filled.Download,
+                        "Download",
+                        tint = FsxColors.EmeraldAccent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            } else {
+                IconButton(onClick = onOpen, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Filled.Info, "Details & Audio Sources", tint = FsxColors.ControlInactive, modifier = Modifier.size(20.dp))
+                }
             }
         }
     }
@@ -697,8 +780,12 @@ private fun RemoteTrackRow(
 private fun TrackDetailsSheetContent(
     details: TrackDetailsState,
     onSelectFormat: (AudioFormatOption) -> Unit,
+    onPlayOnline: () -> Unit,
+    onAddNext: () -> Unit,
+    onAddToQueue: () -> Unit,
     onDownload: () -> Unit,
     onDownloadAlternative: (RemoteTrack) -> Unit,
+    onPlayAlternative: (RemoteTrack) -> Unit,
     onAttachAuthorizedUrl: (String) -> Unit,
     onPlayExisting: (Song) -> Unit,
     onFindAlternatives: () -> Unit,
@@ -749,7 +836,7 @@ private fun TrackDetailsSheetContent(
                     Text(sub, style = MaterialTheme.typography.bodySmall, color = FsxColors.TextTertiary)
                 }
                 Spacer(Modifier.height(4.dp))
-                ProviderBadge(track.provider)
+                ProviderBadge(track.provider, track.sourcePlatform)
             }
         }
 
@@ -826,21 +913,51 @@ private fun TrackDetailsSheetContent(
             }
         }
 
-        if (track.canDownload) {
-            Button(
-                onClick = onDownload,
+        if (track.canDownload || track.supportsOnlinePlayback || track.canStream) {
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = FsxColors.EmeraldAccent,
-                    contentColor = FsxColors.Black,
-                ),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.size(6.dp))
-                Text(
-                    "Download ${details.selectedFormat?.format?.uppercase() ?: track.fileFormat?.uppercase() ?: "Audio"}",
-                    fontWeight = FontWeight.Bold,
-                )
+                OutlinedButton(
+                    onClick = onPlayOnline,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(16.dp), tint = Color.White)
+                    Spacer(Modifier.size(4.dp))
+                    Text("Play Online", color = Color.White, fontSize = 12.sp)
+                }
+                if (track.canDownload) {
+                    Button(
+                        onClick = onDownload,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = FsxColors.EmeraldAccent,
+                            contentColor = FsxColors.Black,
+                        ),
+                    ) {
+                        Icon(Icons.Filled.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text(
+                            "Download ${details.selectedFormat?.format?.uppercase() ?: track.fileFormat?.uppercase() ?: "Audio"}",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(onClick = onAddNext, modifier = Modifier.weight(1f)) {
+                    Text("Play Next", color = FsxColors.TextSecondary, fontSize = 12.sp)
+                }
+                TextButton(onClick = onAddToQueue, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.AutoMirrored.Filled.QueueMusic, null, modifier = Modifier.size(15.dp), tint = FsxColors.TextSecondary)
+                    Spacer(Modifier.size(4.dp))
+                    Text("Add to Queue", color = FsxColors.TextSecondary, fontSize = 12.sp)
+                }
             }
         } else {
             details.availabilityExplanation?.let { msg ->
@@ -926,10 +1043,13 @@ private fun TrackDetailsSheetContent(
                         Column(Modifier.weight(1f)) {
                             Text(match.candidate.title, color = Color.White, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                             Text(
-                                "${match.candidate.provider.name} • ${match.candidate.artist} • ${match.confidence.name}",
+                                "${match.candidate.sourcePlatform ?: match.candidate.provider.name} • ${match.candidate.artist} • ${match.confidence.name}",
                                 color = FsxColors.TextTertiary,
                                 style = MaterialTheme.typography.labelSmall,
                             )
+                        }
+                        IconButton(onClick = { onPlayAlternative(match.candidate) }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Filled.PlayArrow, "Play Online", tint = Color.White, modifier = Modifier.size(18.dp))
                         }
                         Button(
                             onClick = { onDownloadAlternative(match.candidate) },
@@ -961,15 +1081,16 @@ private fun TrackDetailsSheetContent(
 }
 
 @Composable
-private fun ProviderBadge(provider: ProviderType) {
+private fun ProviderBadge(provider: ProviderType, sourcePlatform: String? = null) {
     val (label, color) = when (provider) {
+        ProviderType.EXTRACTOR      -> (sourcePlatform ?: "Media") to Color(0xFFFF7043)
         ProviderType.ARCHIVE_ORG    -> "Archive.org" to FsxColors.EmeraldAccent
         ProviderType.JAMENDO        -> "Jamendo" to FsxColors.EmeraldBright
         ProviderType.SPOTIFY        -> "Spotify" to Color(0xFF1DB954)
         ProviderType.ITUNES_CATALOG -> "FSX Catalog" to Color(0xFF64B5F6)
         ProviderType.FSX_PRECISION  -> "FSX Precision" to FsxColors.EmeraldAccent
         ProviderType.DIRECT_URL     -> "Direct HTTPS" to Color(0xFFBA68C8)
-        else                        -> provider.name to FsxColors.TextTertiary
+        else                        -> (sourcePlatform ?: provider.name) to FsxColors.TextTertiary
     }
     Text(
         label,

@@ -42,7 +42,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -66,11 +68,14 @@ import dev.renomerx.fsx.core.common.extensions.formatFileSize
 import dev.renomerx.fsx.core.datastore.AcquisitionMode
 import dev.renomerx.fsx.core.datastore.ArtworkQualityPreference
 import dev.renomerx.fsx.core.datastore.DuplicatePolicy
+import dev.renomerx.fsx.core.datastore.OnlinePlaybackQuality
+import dev.renomerx.fsx.core.datastore.PreferredAudioContainer
 import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
 import dev.renomerx.fsx.core.provider.ExtractionCapabilityStatus
 import dev.renomerx.fsx.core.provider.ProviderAvailability
 import dev.renomerx.fsx.core.provider.ProviderCapability
 import dev.renomerx.fsx.core.provider.ProviderStatusEntry
+import dev.renomerx.fsx.core.provider.RuntimeInitState
 import dev.renomerx.fsx.core.ui.theme.FsxColors
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -223,6 +228,28 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = FsxColors.TextSecondary,
                     )
+                    Spacer(Modifier.height(8.dp))
+                    Text("Preferred Output Container", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            PreferredAudioContainer.ORIGINAL_BEST to "Original Stream",
+                            PreferredAudioContainer.MP3 to "Convert to MP3",
+                            PreferredAudioContainer.M4A_AAC to "M4A (AAC)",
+                            PreferredAudioContainer.OPUS to "Opus",
+                        ).forEach { (container, label) ->
+                            FilterChip(
+                                selected = uiState.preferredAudioContainer == container,
+                                onClick = { viewModel.setPreferredAudioContainer(container) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     SettingSwitchRow(
                         title = "Preserve original audio format",
@@ -408,6 +435,28 @@ fun SettingsScreen(
                     }
 
                     Spacer(Modifier.height(8.dp))
+                    Text("Preferred Output Container", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            PreferredAudioContainer.ORIGINAL_BEST to "Original Stream",
+                            PreferredAudioContainer.MP3 to "Convert to MP3",
+                            PreferredAudioContainer.M4A_AAC to "M4A (AAC)",
+                            PreferredAudioContainer.OPUS to "Opus",
+                        ).forEach { (container, label) ->
+                            FilterChip(
+                                selected = uiState.preferredAudioContainer == container,
+                                onClick = { viewModel.setPreferredAudioContainer(container) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
                     SettingSwitchRow(
                         title = "Wi-Fi only downloads",
                         subtitle = "Require unmetered Wi-Fi before starting transfers",
@@ -450,44 +499,146 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Component & Extraction Capabilities Diagnostics
+            // 4. Online Playback & Cache Settings
             item {
-                SettingsCard(title = "Acquisition Capabilities & Diagnostics", icon = Icons.Filled.Info) {
-                    val diag = uiState.diagnostics
-                    Text(
-                        "Internal Catalog: ${diag?.catalogSourceName ?: "iTunes Catalog + MusicBrainz"} (${if (diag?.catalogAvailable != false) "Active" else "Unavailable"})",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = FsxColors.EmeraldAccent,
+                SettingsCard(title = "Online Playback & Cache", icon = Icons.Filled.Storage) {
+                    Text("Online Stream Quality", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            OnlinePlaybackQuality.AUTO to "Auto (Balanced)",
+                            OnlinePlaybackQuality.HIGH to "High Audio",
+                            OnlinePlaybackQuality.DATA_SAVER to "Data Saver",
+                        ).forEach { (q, label) ->
+                            FilterChip(
+                                selected = uiState.onlinePlaybackQuality == q,
+                                onClick = { viewModel.setOnlinePlaybackQuality(q) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+                    SettingSwitchRow(
+                        title = "Wi-Fi only online playback",
+                        subtitle = "Block remote streaming on metered mobile connections",
+                        checked = uiState.wifiOnlyStreaming,
+                        onCheckedChange = viewModel::setWifiOnlyStreaming,
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text("Playback Cache Limit", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(128, 256, 512, 1024, 2048).forEach { mb ->
+                            val label = if (mb >= 1024) "${mb / 1024} GB" else "$mb MB"
+                            FilterChip(
+                                selected = uiState.playbackCacheMaxMb == mb,
+                                onClick = { viewModel.setPlaybackCacheMaxMb(mb) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = FsxColors.EmeraldAccent,
+                                    selectedLabelColor = FsxColors.Black,
+                                    containerColor = FsxColors.CardSurface,
+                                    labelColor = FsxColors.TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    val maxBytes = uiState.playbackCacheMaxMb.toLong().coerceAtLeast(1L) * 1024L * 1024L
+                    val usageFrac = (uiState.cacheUsageBytes.toFloat() / maxBytes.toFloat()).coerceIn(0f, 1f)
                     Text(
-                        "Audio Encoder: ${uiState.audioProcessingCaps.encoderEngineName}",
+                        "Cached stream buffer: ${uiState.cacheUsageBytes.formatFileSize()} / ${uiState.playbackCacheMaxMb} MB",
                         style = MaterialTheme.typography.bodySmall,
                         color = FsxColors.TextSecondary,
                     )
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(
+                        progress = { usageFrac },
+                        modifier = Modifier.fillMaxWidth().height(5.dp),
+                        color = FsxColors.EmeraldAccent,
+                        trackColor = FsxColors.CardSurface,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = viewModel::clearPlaybackCache) {
+                        Text("Clear Playback Cache (Keeps Music/FSX)", color = Color.White, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            // 5. Extraction Runtime & Diagnostics (yt-dlp + FFmpeg)
+            item {
+                SettingsCard(title = "Extraction Runtime & Diagnostics", icon = Icons.Filled.Info) {
+                    val rt = uiState.runtimeDiagnostics
+                    val diag = uiState.diagnostics
+                    val stateColor = when (rt.initState) {
+                        RuntimeInitState.READY -> FsxColors.EmeraldAccent
+                        RuntimeInitState.INITIALIZING, RuntimeInitState.UPDATING -> Color(0xFF90CAF9)
+                        RuntimeInitState.UNAVAILABLE, RuntimeInitState.FAILED -> FsxColors.Error
+                        RuntimeInitState.UNINITIALIZED -> FsxColors.Warning
+                    }
+                    Text(
+                        "yt-dlp Runtime: ${rt.initState.name} ${rt.ytdlpVersion?.let { "• v$it" }.orEmpty()}",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = stateColor,
+                    )
+                    Text(
+                        "FFmpeg: ${if (rt.ffmpegAvailable) "Ready (${rt.ffmpegVersion ?: "bundled"})" else "Unavailable"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (rt.ffmpegAvailable) FsxColors.EmeraldAccent else FsxColors.Warning,
+                    )
+                    if (rt.supportedAbis.isNotEmpty()) {
+                        Text(
+                            "Device ABIs: ${rt.supportedAbis.joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FsxColors.TextTertiary,
+                        )
+                    }
+                    Text(
+                        rt.statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.TextSecondary,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    rt.recoveryHint?.let { hint ->
+                        Text(
+                            hint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FsxColors.Warning,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                     Spacer(Modifier.height(6.dp))
-                    when (val ex = diag?.extractionStatus) {
-                        is ExtractionCapabilityStatus.Available -> {
-                            Text(
-                                "${ex.engineName} v${ex.version}: Operational",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = FsxColors.EmeraldAccent,
-                            )
+                    Text(
+                        "Internal Catalog: ${diag?.catalogSourceName ?: "iTunes Catalog + MusicBrainz"} (${if (diag?.catalogAvailable != false) "Active" else "Unavailable"})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.TextSecondary,
+                    )
+                    Text(
+                        "Native Fallback Encoder: ${uiState.audioProcessingCaps.encoderEngineName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = FsxColors.TextTertiary,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = viewModel::updateExtractionRuntime,
+                            enabled = !uiState.isUpdatingRuntime,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = FsxColors.EmeraldAccent,
+                                contentColor = FsxColors.Black,
+                            ),
+                        ) {
+                            Text(if (uiState.isUpdatingRuntime) "Updating…" else "Update yt-dlp", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
-                        is ExtractionCapabilityStatus.Unavailable -> {
-                            Text(
-                                "${ex.componentName}: ${ex.reason}",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = FsxColors.Warning,
-                            )
-                            Text(
-                                ex.details,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = FsxColors.TextTertiary,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
+                        OutlinedButton(
+                            onClick = viewModel::reinitializeExtractionRuntime,
+                            enabled = !uiState.isUpdatingRuntime,
+                        ) {
+                            Text("Re-initialize", color = Color.White, fontSize = 12.sp)
                         }
-                        null -> Unit
                     }
                 }
             }

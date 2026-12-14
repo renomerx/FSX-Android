@@ -58,6 +58,7 @@ data class DownloadJob(
     val isrc               : String? = null,
     val recordingVersion   : String? = null,
     val processingSummary  : String? = null,
+    val sourcePlatform     : String? = null,
 ) {
     val isIndeterminate: Boolean get() = bytesTotal <= 0L && status == DownloadStatus.DOWNLOADING
 }
@@ -133,6 +134,7 @@ internal fun DownloadJobEntity.toUiDomainJob() = DownloadJob(
     isrc = isrc,
     recordingVersion = recordingVersion,
     processingSummary = processingSummary,
+    sourcePlatform = sourcePlatform,
 )
 
 data class ImportUiState(

@@ -14,6 +14,7 @@ import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.datastore.AcquisitionMode
 import dev.renomerx.fsx.core.datastore.FsxPreferences
 import dev.renomerx.fsx.core.model.Playlist
+import dev.renomerx.fsx.core.model.RemoteTrackPlaybackRequest
 import dev.renomerx.fsx.core.model.Song
 import dev.renomerx.fsx.core.provider.AudioFormatOption
 import dev.renomerx.fsx.core.provider.FsxEngineMode
@@ -85,6 +86,7 @@ data class DiscoveryUiState(
     val storageInfo     : FsxStorageManager.StorageInfo? = null,
     val trackDetails    : TrackDetailsState?            = null,
     val hasSearched     : Boolean                       = false,
+    val resolvingTrackId: String?                       = null,
     val programTextEvent: ProgrammaticTextEvent?        = null,
 )
 
@@ -559,11 +561,16 @@ class DiscoveryViewModel internal constructor(
             openTrackDetails(track)
             return
         }
-        val url = selectedFormat?.downloadUrl ?: track.downloadUrl ?: run {
+        val url = selectedFormat?.downloadUrl ?: track.downloadUrl ?: track.extractorTargetUrl ?: run {
             _uiState.update { it.copy(error = "No permitted download URL for '${track.title}'.") }
             return
         }
         val formatHint = selectedFormat?.format ?: track.fileFormat
+        val backend = if (track.provider == ProviderType.EXTRACTOR || !track.extractorTargetUrl.isNullOrBlank()) {
+            "YTDLP_EXTRACTOR"
+        } else {
+            "HTTP"
+        }
 
         viewModelScope.launch {
             val maxSizeMb = preferences.maxDownloadSizeMb.first()
@@ -589,6 +596,9 @@ class DiscoveryViewModel internal constructor(
                         isrc = track.isrc,
                         recordingVersion = track.recordingVersion,
                         maxFileSizeMb = maxSizeMb,
+                        executionBackend = backend,
+                        selectedFormatId = selectedFormat?.formatId ?: track.preferredFormatId,
+                        sourcePlatform = track.sourcePlatform,
                     )
                 )
             }
@@ -713,5 +723,90 @@ class DiscoveryViewModel internal constructor(
 
     fun clearError() {
         _uiState.update { it.copy(error = null, statusNotice = null) }
+    }
+
+    fun buildPlaybackRequest(
+        track: RemoteTrack,
+        selectedFormat: AudioFormatOption? = null,
+    ): RemoteTrackPlaybackRequest? {
+        val streamUrl = selectedFormat?.downloadUrl
+            ?: track.streamUrl?.takeIf { it.startsWith("https://", true) }
+        val extractorUrl = track.extractorTargetUrl?.takeIf { it.startsWith("https://", true) }
+            ?: track.downloadUrl?.takeIf { track.provider == ProviderType.EXTRACTOR && it.startsWith("https://", true) }
+        if (streamUrl.isNullOrBlank() && extractorUrl.isNullOrBlank()) return null
+
+        val canonicalId = precisionEngine.toCanonicalRecording(track).canonicalId
+        return RemoteTrackPlaybackRequest(
+            canonicalId = canonicalId,
+            title = track.title,
+            artist = track.artist.ifBlank { "Unknown Artist" },
+            album = track.album,
+            artworkUrl = track.artworkUrl,
+            durationMs = track.duration,
+            directStreamUrl = streamUrl,
+            extractorTargetUrl = extractorUrl,
+            preferredFormatId = selectedFormat?.formatId ?: track.preferredFormatId,
+            mimeType = selectedFormat?.format?.let { "audio/$it" },
+            sourcePlatform = track.sourcePlatform ?: track.provider.name,
+            providerName = track.provider.name,
+            sourceTrackId = track.id,
+            isrc = track.isrc,
+        )
+    }
+
+    fun findLocalMatchingSong(track: RemoteTrack): Song? {
+        val normTitle = TrackMatcher.foldForComparison(track.title.normalizeForSearch())
+        val normArtist = TrackMatcher.foldForComparison(track.artist.normalizeForSearch())
+        return cachedLocalSongs.firstOrNull { local ->
+            (!track.isrc.isNullOrBlank() && local.isrc.equals(track.isrc, ignoreCase = true)) ||
+                (local.sourceProvider == track.provider.name && local.sourceTrackId == track.id) ||
+                (normTitle.isNotBlank() &&
+                    TrackMatcher.foldForComparison(local.title.normalizeForSearch()) == normTitle &&
+                    (normArtist.isBlank() || TrackMatcher.foldForComparison(local.artist.normalizeForSearch()) == normArtist))
+        }
+    }
+
+    fun playOrResolveOnline(
+        track: RemoteTrack,
+        selectedFormat: AudioFormatOption? = null,
+        onPlayOffline: (Song) -> Unit,
+        onPlayOnline: (RemoteTrackPlaybackRequest) -> Unit,
+    ) {
+        findLocalMatchingSong(track)?.let { existing ->
+            onPlayOffline(existing)
+            return
+        }
+        buildPlaybackRequest(track, selectedFormat)?.let { req ->
+            onPlayOnline(req)
+            return
+        }
+        // Lazy source lookup for Spotify / Catalog metadata-only tracks
+        viewModelScope.launch {
+            _uiState.update { it.copy(resolvingTrackId = track.id, error = null) }
+            val res = withContext(ioDispatcher) {
+                precisionEngine.resolveActionableSourceForTrack(track)
+            }
+            _uiState.update { it.copy(resolvingTrackId = null) }
+            when (res) {
+                is FsxResult.Success -> {
+                    val best = res.data.firstOrNull()?.candidate
+                    val enriched = best?.copy(
+                        artworkUrl = best.artworkUrl ?: track.artworkUrl,
+                        album = best.album ?: track.album,
+                        isrc = best.isrc ?: track.isrc,
+                    )
+                    val req = enriched?.let { buildPlaybackRequest(it) }
+                    if (req != null) {
+                        onPlayOnline(req)
+                    } else {
+                        openTrackDetails(track)
+                    }
+                }
+                is FsxResult.Error -> {
+                    _uiState.update { it.copy(error = res.userMessage()) }
+                }
+                is FsxResult.Loading -> Unit
+            }
+        }
     }
 }

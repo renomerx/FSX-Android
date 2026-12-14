@@ -472,7 +472,7 @@ internal fun ManagedDownloadCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     val metaLine = buildString {
-                        append(job.provider)
+                        append(job.sourcePlatform ?: job.provider)
                         append(" • ")
                         append(job.status.label)
                         if (job.status == DownloadStatus.DOWNLOADING || job.status == DownloadStatus.PAUSED) {

@@ -19,6 +19,7 @@ dependencies {
     implementation(project(":core:core-ui"))
     implementation(project(":core:core-database"))
     implementation(project(":core:core-datastore"))
+    implementation(project(":core:core-media"))
     implementation(project(":core:core-provider"))
     implementation(project(":core:core-scanner"))
     implementation(platform(libs.compose.bom))

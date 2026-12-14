@@ -7,16 +7,23 @@ package dev.renomerx.fsx.feature.settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.datastore.AcquisitionMode
 import dev.renomerx.fsx.core.datastore.ArtworkQualityPreference
 import dev.renomerx.fsx.core.datastore.DuplicatePolicy
 import dev.renomerx.fsx.core.datastore.FsxPreferences
+import dev.renomerx.fsx.core.datastore.OnlinePlaybackQuality
+import dev.renomerx.fsx.core.datastore.PreferredAudioContainer
 import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
+import dev.renomerx.fsx.core.media.cache.PlaybackCacheManager
 import dev.renomerx.fsx.core.provider.EngineDiagnosticSnapshot
+import dev.renomerx.fsx.core.provider.ExtractionRuntimeDiagnostics
 import dev.renomerx.fsx.core.provider.FsxPrecisionMusicEngine
+import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
 import dev.renomerx.fsx.core.provider.ProviderRegistry
 import dev.renomerx.fsx.core.provider.ProviderStatusEntry
 import dev.renomerx.fsx.core.provider.ProviderType
+import dev.renomerx.fsx.core.provider.RuntimeInitState
 import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingCapabilities
 import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingEngine
 import dev.renomerx.fsx.core.scanner.storage.FsxStorageManager
@@ -41,10 +48,15 @@ data class ProviderSettingsUiState(
     val storageOrganizationMode: StorageOrganizationMode = StorageOrganizationMode.ARTIST_ALBUM,
     val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.SKIP_EXISTING,
     val preferredQuality: String = "BEST_AVAILABLE",
+    val preferredAudioContainer: PreferredAudioContainer = PreferredAudioContainer.ORIGINAL_BEST,
     val preserveOriginalAudioFormat: Boolean = true,
     val convertToMp3Enabled: Boolean = false,
     val mp3BitrateKbps: Int = 192,
     val maxDownloadSizeMb: Int = 150,
+    val onlinePlaybackQuality: OnlinePlaybackQuality = OnlinePlaybackQuality.AUTO,
+    val wifiOnlyStreaming: Boolean = false,
+    val playbackCacheMaxMb: Int = 512,
+    val cacheUsageBytes: Long = 0L,
     val autoMetadataEnrichment: Boolean = true,
     val embedArtworkAndTags: Boolean = true,
     val artworkQualityPreference: ArtworkQualityPreference = ArtworkQualityPreference.HIGH_RES_600,
@@ -54,6 +66,8 @@ data class ProviderSettingsUiState(
     val searchDebounceMs: Long = 600L,
     val providerStatuses: List<ProviderStatusEntry> = emptyList(),
     val diagnostics: EngineDiagnosticSnapshot? = null,
+    val runtimeDiagnostics: ExtractionRuntimeDiagnostics = ExtractionRuntimeDiagnostics(RuntimeInitState.UNINITIALIZED),
+    val isUpdatingRuntime: Boolean = false,
     val audioProcessingCaps: AudioProcessingCapabilities = AudioProcessingEngine.capabilities,
     val storageInfo: FsxStorageManager.StorageInfo? = null,
     val isRefreshing: Boolean = false,
@@ -67,6 +81,8 @@ class ProviderSettingsViewModel @Inject constructor(
     private val providerRegistry: ProviderRegistry,
     private val precisionEngine: FsxPrecisionMusicEngine,
     private val storageManager: FsxStorageManager,
+    private val extractionAdapter: PermittedExtractionAdapter,
+    private val playbackCacheManager: PlaybackCacheManager,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ProviderSettingsUiState())
@@ -74,7 +90,40 @@ class ProviderSettingsViewModel @Inject constructor(
 
     init {
         observePreferences()
+        observeRuntimeAndCache()
         refreshProvidersAndStorage()
+    }
+
+    private fun observeRuntimeAndCache() {
+        viewModelScope.launch {
+            extractionAdapter.observeRuntimeState().collect { rt ->
+                _uiState.update { it.copy(runtimeDiagnostics = rt) }
+            }
+        }
+        viewModelScope.launch {
+            playbackCacheManager.cacheUsageBytes.collect { bytes ->
+                _uiState.update { it.copy(cacheUsageBytes = bytes) }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                preferences.onlinePlaybackQuality,
+                preferences.wifiOnlyStreaming,
+                preferences.playbackCacheMaxMb,
+                preferences.preferredAudioContainer,
+            ) { onlineQ, wifiStream, cacheMaxMb, container ->
+                OnlineMediaPrefs(onlineQ, wifiStream, cacheMaxMb, container)
+            }.collect { p ->
+                _uiState.update {
+                    it.copy(
+                        onlinePlaybackQuality = p.quality,
+                        wifiOnlyStreaming = p.wifiOnly,
+                        playbackCacheMaxMb = p.cacheMaxMb,
+                        preferredAudioContainer = p.container,
+                    )
+                }
+            }
+        }
     }
 
     private fun observePreferences() {
@@ -160,12 +209,15 @@ class ProviderSettingsViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             val (diag, info) = withContext(Dispatchers.IO) {
+                playbackCacheManager.refreshCacheUsage()
                 precisionEngine.diagnosticSnapshot() to storageManager.getStorageInfo()
             }
             _uiState.update {
                 it.copy(
                     providerStatuses = diag.activeAudioProviders,
                     diagnostics = diag,
+                    runtimeDiagnostics = extractionAdapter.runtimeDiagnostics(),
+                    cacheUsageBytes = playbackCacheManager.cacheUsageBytes.value,
                     storageInfo = info,
                     isRefreshing = false,
                 )
@@ -277,6 +329,67 @@ class ProviderSettingsViewModel @Inject constructor(
         viewModelScope.launch { preferences.setSearchDebounceMs(ms) }
     }
 
+    fun setPreferredAudioContainer(container: PreferredAudioContainer) {
+        viewModelScope.launch { preferences.setPreferredAudioContainer(container) }
+    }
+
+    fun setOnlinePlaybackQuality(quality: OnlinePlaybackQuality) {
+        viewModelScope.launch { preferences.setOnlinePlaybackQuality(quality) }
+    }
+
+    fun setWifiOnlyStreaming(wifiOnly: Boolean) {
+        viewModelScope.launch { preferences.setWifiOnlyStreaming(wifiOnly) }
+    }
+
+    fun setPlaybackCacheMaxMb(maxMb: Int) {
+        viewModelScope.launch { preferences.setPlaybackCacheMaxMb(maxMb) }
+    }
+
+    fun clearPlaybackCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val freed = playbackCacheManager.clearCache()
+            val mb = freed / (1024L * 1024L)
+            _uiState.update {
+                it.copy(
+                    cacheUsageBytes = playbackCacheManager.cacheUsageBytes.value,
+                    statusBanner = "Cleared playback cache (${mb} MB freed). Saved offline songs are untouched.",
+                    errorBanner = null,
+                )
+            }
+        }
+    }
+
+    fun reinitializeExtractionRuntime() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingRuntime = true, statusBanner = null, errorBanner = null) }
+            val rt = withContext(Dispatchers.IO) { extractionAdapter.ensureInitialized() }
+            refreshProvidersAndStorage()
+            _uiState.update {
+                it.copy(
+                    isUpdatingRuntime = false,
+                    runtimeDiagnostics = rt,
+                    statusBanner = if (rt.initState == RuntimeInitState.READY) rt.statusMessage else null,
+                    errorBanner = if (rt.initState != RuntimeInitState.READY) rt.statusMessage else null,
+                )
+            }
+        }
+    }
+
+    fun updateExtractionRuntime() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingRuntime = true, statusBanner = null, errorBanner = null) }
+            val res = withContext(Dispatchers.IO) { extractionAdapter.updateRuntime() }
+            refreshProvidersAndStorage()
+            _uiState.update {
+                when (res) {
+                    is FsxResult.Success -> it.copy(isUpdatingRuntime = false, statusBanner = res.data, errorBanner = null)
+                    is FsxResult.Error -> it.copy(isUpdatingRuntime = false, errorBanner = res.userMessage())
+                    is FsxResult.Loading -> it.copy(isUpdatingRuntime = false)
+                }
+            }
+        }
+    }
+
     fun dismissBanners() {
         _uiState.update { it.copy(statusBanner = null, errorBanner = null) }
     }
@@ -311,5 +424,12 @@ class ProviderSettingsViewModel @Inject constructor(
         val artQual: ArtworkQualityPreference,
         val autoLibSync: Boolean,
         val notifications: Boolean,
+    )
+
+    private data class OnlineMediaPrefs(
+        val quality: OnlinePlaybackQuality,
+        val wifiOnly: Boolean,
+        val cacheMaxMb: Int,
+        val container: PreferredAudioContainer,
     )
 }
