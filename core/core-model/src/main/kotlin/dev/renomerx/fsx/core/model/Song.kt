@@ -68,6 +68,12 @@ data class Song(
     val isrc: String? = null,
     val contentSha256: String? = null,
     val recordingVersion: String? = null,
+    val isRemoteStream: Boolean = false,
+    val streamExtractorUrl: String? = null,
+    val preferredFormatId: String? = null,
+    val remoteMimeType: String? = null,
+    val remoteCacheKey: String? = null,
+    val sourcePlatform: String? = null,
 ) {
     val displayArtist: String
         get() = if (artists.size > 1) artists.joinToString(", ") else artist

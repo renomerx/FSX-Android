@@ -6,6 +6,8 @@ package dev.renomerx.fsx.core.provider
 
 import dev.renomerx.fsx.core.common.result.ErrorCode
 import dev.renomerx.fsx.core.common.result.FsxResult
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import java.net.URI
 
 enum class ProviderCapability {
@@ -77,6 +79,7 @@ sealed interface ExternalTrackIdentifier {
     data class SpotifyAlbum(val albumId: String, val rawUrl: String) : ExternalTrackIdentifier
     data class SpotifyPlaylist(val playlistId: String, val rawUrl: String) : ExternalTrackIdentifier
     data class Isrc(val code: String) : ExternalTrackIdentifier
+    data class SupportedMediaUrl(val url: String, val platform: String) : ExternalTrackIdentifier
     data class DirectAudioUrl(val url: String) : ExternalTrackIdentifier
     data class FreeTextQuery(val query: String) : ExternalTrackIdentifier
 }
@@ -122,10 +125,60 @@ interface CatalogMetadataSource {
     suspend fun lookupIsrcMetadata(title: String, artist: String): CatalogEnrichmentHit? = null
 }
 
+enum class RuntimeInitState {
+    UNINITIALIZED,
+    INITIALIZING,
+    READY,
+    UPDATING,
+    UNAVAILABLE,
+    FAILED,
+}
+
+data class ExtractionRuntimeDiagnostics(
+    val initState: RuntimeInitState,
+    val ytdlpVersion: String? = null,
+    val ffmpegAvailable: Boolean = false,
+    val ffmpegVersion: String? = null,
+    val supportedAbis: List<String> = emptyList(),
+    val lastUpdatedAtMs: Long? = null,
+    val statusMessage: String = "",
+    val recoveryHint: String? = null,
+)
+
+data class ExtractedStreamResult(
+    val streamUrl: String,
+    val canonicalId: String,
+    val formatId: String? = null,
+    val formatExt: String? = null,
+    val codec: String? = null,
+    val bitrateKbps: Int? = null,
+    val mimeType: String? = null,
+    val durationMs: Long? = null,
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val artworkUrl: String? = null,
+    val title: String? = null,
+    val artist: String? = null,
+    val sourcePlatform: String? = null,
+)
+
+data class ExtractedDownloadResult(
+    val outputFilePath: String,
+    val extension: String,
+    val mimeType: String,
+    val fileSizeBytes: Long,
+    val durationMs: Long? = null,
+    val formatId: String? = null,
+    val bitrateKbps: Int? = null,
+    val codec: String? = null,
+    val title: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+)
+
 /**
- * Isolated internal contract for optional permitted extraction runtimes (e.g. yt-dlp
- * compatibility evaluation). Default Android builds bind [NoBundledExtractionRuntime]
- * so zero heavyweight Python runtimes or non-permitted client spoofing are shipped.
+ * Isolated internal contract for the Android extraction runtime (backed in production by
+ * youtubedl-android + FFmpeg inside `:core:core-extractor`, and [NoBundledExtractionRuntime]
+ * only for unit tests or explicitly unsupported environments).
  */
 sealed interface ExtractionCapabilityStatus {
     data class Available(val engineName: String, val version: String) : ExtractionCapabilityStatus
@@ -138,19 +191,96 @@ sealed interface ExtractionCapabilityStatus {
 
 interface PermittedExtractionAdapter {
     fun capabilityStatus(): ExtractionCapabilityStatus
+
+    fun runtimeDiagnostics(): ExtractionRuntimeDiagnostics = when (val st = capabilityStatus()) {
+        is ExtractionCapabilityStatus.Available -> ExtractionRuntimeDiagnostics(
+            initState = RuntimeInitState.READY,
+            ytdlpVersion = st.version,
+            ffmpegAvailable = false,
+            statusMessage = "${st.engineName} ready (${st.version})",
+        )
+        is ExtractionCapabilityStatus.Unavailable -> ExtractionRuntimeDiagnostics(
+            initState = RuntimeInitState.UNAVAILABLE,
+            statusMessage = st.reason,
+            recoveryHint = st.details,
+        )
+    }
+
+    fun observeRuntimeState(): Flow<ExtractionRuntimeDiagnostics> = flowOf(runtimeDiagnostics())
+
+    suspend fun ensureInitialized(): ExtractionRuntimeDiagnostics = runtimeDiagnostics()
+
+    suspend fun updateRuntime(): FsxResult<String> = FsxResult.Error(
+        message = "Runtime update unsupported by this adapter.",
+        code = ErrorCode.RUNTIME_UPDATE_FAILED,
+    )
+
+    suspend fun searchPermittedMedia(query: String, limit: Int = 8): FsxResult<List<RemoteTrack>> =
+        FsxResult.Success(emptyList())
+
+    suspend fun resolveMediaUrl(url: String): FsxResult<RemoteTrack> =
+        FsxResult.Error(
+            message = "URL extraction is unavailable.",
+            code = ErrorCode.PROVIDER_UNAVAILABLE,
+        )
+
     suspend fun resolvePermittedTrack(canonical: CanonicalRecording): FsxResult<List<RemoteTrack>>
+
+    suspend fun resolvePlayableStream(
+        targetUrl: String,
+        canonicalId: String,
+        preferredFormatId: String? = null,
+        preferLowBitrate: Boolean = false,
+    ): FsxResult<ExtractedStreamResult> = FsxResult.Error(
+        message = "Online stream extraction is unavailable.",
+        code = ErrorCode.PROVIDER_UNAVAILABLE,
+    )
+
+    suspend fun downloadExtractedAudio(
+        jobId: String,
+        targetUrl: String,
+        stagingDirPath: String,
+        preferredFormatId: String? = null,
+        convertToMp3: Boolean = false,
+        targetMp3BitrateKbps: Int = 192,
+        preferredContainer: String = "ORIGINAL_BEST",
+        onProgress: (
+            progressFraction: Float,
+            downloadedBytes: Long?,
+            totalBytes: Long?,
+            speedBps: Long?,
+            etaSeconds: Int?,
+            statusLine: String,
+        ) -> Unit = { _, _, _, _, _, _ -> },
+    ): FsxResult<ExtractedDownloadResult> = FsxResult.Error(
+        message = "Extraction download is unavailable.",
+        code = ErrorCode.PROVIDER_UNAVAILABLE,
+    )
+
+    fun cancelExtraction(jobId: String): Boolean = false
+
+    suspend fun transcodeAudioWithFfmpeg(
+        jobId: String,
+        inputPath: String,
+        outputPath: String,
+        targetExtension: String,
+        targetBitrateKbps: Int,
+    ): FsxResult<Unit> = FsxResult.Error(
+        message = "FFmpeg runtime is unavailable.",
+        code = ErrorCode.PROCESSING_FAILED,
+    )
 }
 
 object NoBundledExtractionRuntime : PermittedExtractionAdapter {
     override fun capabilityStatus(): ExtractionCapabilityStatus = ExtractionCapabilityStatus.Unavailable(
-        componentName = "Optional Extraction Runtime (yt-dlp)",
-        reason = "Not bundled in base Android APK",
-        details = "Embedding Python/yt-dlp across 4 Android ABIs adds ~70-130 MB native runtime overhead and is omitted; FSX uses native Internet Archive, Direct HTTPS Audio, and SAF Local Imports cleanly.",
+        componentName = "Extraction Runtime (yt-dlp)",
+        reason = "Not available in this test or fallback environment",
+        details = "Test/fallback stub runtime active; FSX production builds bind the native Android extractor.",
     )
 
     override suspend fun resolvePermittedTrack(canonical: CanonicalRecording): FsxResult<List<RemoteTrack>> =
         FsxResult.Error(
-            message = "Optional extraction runtime is not installed.",
+            message = "Extraction runtime is not installed.",
             code = ErrorCode.PROVIDER_UNAVAILABLE,
         )
 }
@@ -179,6 +309,9 @@ object SpotifyLinkParser {
         }
         EMBEDDED_SPOTIFY_URI_REGEX.find(trimmed)?.value?.let { foundUri ->
             parseDirectToken(foundUri)?.let { return it }
+        }
+        Regex("https://[^\\s\"'<>]+", RegexOption.IGNORE_CASE).find(trimmed)?.value?.let { httpsUrl ->
+            parseDirectToken(httpsUrl)?.let { return it }
         }
 
         return null
@@ -275,8 +408,29 @@ object SpotifyLinkParser {
             if (trimmed.startsWith("https://", ignoreCase = true) && DIRECT_AUDIO_EXT_REGEX.containsMatchIn(uri.path.orEmpty())) {
                 return ExternalTrackIdentifier.DirectAudioUrl(trimmed)
             }
+            if (trimmed.startsWith("https://", ignoreCase = true)) {
+                detectSupportedMediaPlatform(host, uri.path.orEmpty())?.let { platform ->
+                    return ExternalTrackIdentifier.SupportedMediaUrl(trimmed, platform)
+                }
+            }
         }
 
         return null
+    }
+
+    fun detectSupportedMediaPlatform(host: String, path: String = ""): String? {
+        val h = host.lowercase().removePrefix("www.")
+        return when {
+            h == "music.youtube.com" -> "YouTube Music"
+            h == "youtube.com" || h == "m.youtube.com" || h == "youtu.be" -> "YouTube"
+            h == "soundcloud.com" || h == "on.soundcloud.com" || h == "m.soundcloud.com" -> "SoundCloud"
+            h == "bandcamp.com" || h.endsWith(".bandcamp.com") -> "Bandcamp"
+            h == "audius.co" -> "Audius"
+            h == "mixcloud.com" -> "Mixcloud"
+            h == "vimeo.com" || h == "player.vimeo.com" -> "Vimeo"
+            h == "dailymotion.com" || h == "dai.ly" -> "Dailymotion"
+            h == "archive.org" && path.startsWith("/details/", ignoreCase = true) -> "Internet Archive"
+            else -> null
+        }
     }
 }

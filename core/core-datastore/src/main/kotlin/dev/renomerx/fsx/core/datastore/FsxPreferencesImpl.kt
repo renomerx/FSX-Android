@@ -80,6 +80,12 @@ class FsxPreferencesImpl @Inject constructor(
         val DL_NOTIFS        = booleanPreferencesKey("download_notifications_enabled")
         val FALLBACK_ENABLED = booleanPreferencesKey("provider_fallback_enabled")
         val SEARCH_DEBOUNCE  = longPreferencesKey("search_debounce_ms")
+        val ONLINE_QUALITY   = stringPreferencesKey("online_playback_quality")
+        val WIFI_STREAMING   = booleanPreferencesKey("wifi_only_streaming")
+        val CACHE_MAX_MB     = intPreferencesKey("playback_cache_max_mb")
+        val PREF_CONTAINER   = stringPreferencesKey("preferred_audio_container")
+        val RUNTIME_UPD_MS   = longPreferencesKey("last_runtime_update_ms")
+        val RUNTIME_UPD_VER  = stringPreferencesKey("last_runtime_update_version")
     }
 
     private inline fun <reified T : Enum<T>> Flow<Preferences>.enumPref(
@@ -339,6 +345,56 @@ class FsxPreferencesImpl @Inject constructor(
     override val searchDebounceMs = ds.data.map { (it[K.SEARCH_DEBOUNCE] ?: 600L).coerceIn(300L, 1200L) }
     override suspend fun setSearchDebounceMs(ms: Long) {
         ds.edit { it[K.SEARCH_DEBOUNCE] = ms.coerceIn(300L, 1200L) }
+    }
+
+    override val onlinePlaybackQuality = ds.data.enumPref(K.ONLINE_QUALITY, OnlinePlaybackQuality.AUTO)
+    override suspend fun setOnlinePlaybackQuality(quality: OnlinePlaybackQuality) {
+        ds.edit { it[K.ONLINE_QUALITY] = quality.name }
+    }
+
+    override val wifiOnlyStreaming = ds.data.map { it[K.WIFI_STREAMING] ?: false }
+    override suspend fun setWifiOnlyStreaming(wifiOnly: Boolean) {
+        ds.edit { it[K.WIFI_STREAMING] = wifiOnly }
+    }
+
+    override val playbackCacheMaxMb = ds.data.map { (it[K.CACHE_MAX_MB] ?: 512).coerceIn(128, 2048) }
+    override suspend fun setPlaybackCacheMaxMb(maxMb: Int) {
+        val valid = when (maxMb) {
+            128, 256, 512, 1024, 2048 -> maxMb
+            else -> maxMb.coerceIn(128, 2048)
+        }
+        ds.edit { it[K.CACHE_MAX_MB] = valid }
+    }
+
+    override val preferredAudioContainer = ds.data.enumPref(K.PREF_CONTAINER, PreferredAudioContainer.ORIGINAL_BEST)
+    override suspend fun setPreferredAudioContainer(container: PreferredAudioContainer) {
+        ds.edit {
+            it[K.PREF_CONTAINER] = container.name
+            when (container) {
+                PreferredAudioContainer.ORIGINAL_BEST -> {
+                    it[K.PRESERVE_ORIG] = true
+                    it[K.CONVERT_MP3] = false
+                }
+                PreferredAudioContainer.MP3 -> {
+                    it[K.PRESERVE_ORIG] = false
+                    it[K.CONVERT_MP3] = true
+                }
+                PreferredAudioContainer.M4A_AAC,
+                PreferredAudioContainer.OPUS -> {
+                    it[K.PRESERVE_ORIG] = false
+                    it[K.CONVERT_MP3] = false
+                }
+            }
+        }
+    }
+
+    override val lastRuntimeUpdateAtMs = ds.data.map { it[K.RUNTIME_UPD_MS] ?: 0L }
+    override val lastRuntimeUpdateVersion = ds.data.map { it[K.RUNTIME_UPD_VER] ?: "" }
+    override suspend fun setLastRuntimeUpdate(version: String, updatedAtMs: Long) {
+        ds.edit {
+            it[K.RUNTIME_UPD_VER] = version
+            it[K.RUNTIME_UPD_MS] = updatedAtMs
+        }
     }
 
     override suspend fun migrateLegacyAcquisitionPreferences() {

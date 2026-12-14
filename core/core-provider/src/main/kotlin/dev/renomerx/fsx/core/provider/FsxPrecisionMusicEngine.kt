@@ -124,6 +124,9 @@ class FsxPrecisionMusicEngine(
                     )
                 )
             }
+            is ExternalTrackIdentifier.SupportedMediaUrl -> {
+                resolveSupportedMediaUrl(id)
+            }
             is ExternalTrackIdentifier.DirectAudioUrl -> {
                 resolveDirectAudio(id)
             }
@@ -150,12 +153,54 @@ class FsxPrecisionMusicEngine(
                 )
             )
         return when (val res = directProvider.resolveIdentifier(id)) {
-            is FsxResult.Success -> CompositeSearchResults(
-                tracks = listOf(res.data),
-                byProvider = mapOf(res.data.provider to listOf(res.data)),
-            )
+            is FsxResult.Success -> {
+                val track = res.data.copy(
+                    resolutionState = TrackResolutionState.DOWNLOAD_READY,
+                    supportsOnlinePlayback = true,
+                    sourcePlatform = "Direct HTTPS",
+                )
+                CompositeSearchResults(
+                    tracks = listOf(track),
+                    byProvider = mapOf(track.provider to listOf(track)),
+                )
+            }
             is FsxResult.Error -> CompositeSearchResults(
                 providerErrors = mapOf(ProviderType.DIRECT_URL to res),
+                queryError = res,
+            )
+            is FsxResult.Loading -> CompositeSearchResults()
+        }
+    }
+
+    private suspend fun resolveSupportedMediaUrl(
+        id: ExternalTrackIdentifier.SupportedMediaUrl,
+    ): CompositeSearchResults {
+        return when (val res = extractionAdapter.resolveMediaUrl(id.url)) {
+            is FsxResult.Success -> {
+                val base = res.data.copy(
+                    sourcePlatform = res.data.sourcePlatform ?: id.platform,
+                    extractorTargetUrl = res.data.extractorTargetUrl ?: id.url,
+                )
+                val enriched = enrichFromCatalogSafely(base)
+                CompositeSearchResults(
+                    tracks = listOf(enriched),
+                    byProvider = mapOf(enriched.provider to listOf(enriched)),
+                    resolvedLink = ResolvedLinkResult(
+                        identifier = id,
+                        primaryTrack = enriched,
+                        authorizedDownloadCandidates = listOf(
+                            TrackMatchResult(
+                                candidate = enriched,
+                                confidence = MatchConfidence.EXACT_ID,
+                                score = 1.0f,
+                                reasons = listOf("Resolved ${id.platform} media URL"),
+                            )
+                        ),
+                    ),
+                )
+            }
+            is FsxResult.Error -> CompositeSearchResults(
+                providerErrors = mapOf(ProviderType.EXTRACTOR to res),
                 queryError = res,
             )
             is FsxResult.Loading -> CompositeSearchResults()
@@ -212,17 +257,42 @@ class FsxPrecisionMusicEngine(
         )
         candidatesResult.errors.forEach { (p, err) -> providerErrors[p] = err }
 
+        val verifiedWithMeta = candidatesResult.verified.map { matchRes ->
+            val cand = matchRes.candidate
+            val updatedCand = cand.copy(
+                title = enriched.title.ifBlank { cand.title },
+                artist = enriched.artist.ifBlank { cand.artist },
+                album = enriched.album ?: cand.album,
+                albumArtist = enriched.albumArtist ?: cand.albumArtist,
+                artworkUrl = enriched.artworkUrl ?: cand.artworkUrl,
+                duration = enriched.duration ?: cand.duration,
+                year = enriched.year ?: cand.year,
+                releaseDate = enriched.releaseDate ?: cand.releaseDate,
+                genre = enriched.genre ?: cand.genre,
+                isrc = enriched.isrc ?: cand.isrc,
+                trackNumber = enriched.trackNumber ?: cand.trackNumber,
+                discNumber = enriched.discNumber ?: cand.discNumber,
+                spotifyTrackId = spotifyId ?: cand.spotifyTrackId,
+                itunesTrackId = enriched.itunesTrackId ?: cand.itunesTrackId,
+                matchConfidence = matchRes.confidence,
+                resolutionState = if (cand.canDownload) TrackResolutionState.DOWNLOAD_READY else TrackResolutionState.STREAM_READY,
+            )
+            matchRes.copy(candidate = updatedCand)
+        }
+
         val combined = buildList {
-            candidatesResult.verified.forEach { add(it.candidate) }
-            if (none { it.provider == enriched.provider && it.id == enriched.id }) {
-                add(enriched)
+            verifiedWithMeta.forEach { add(it.candidate) }
+            if (verifiedWithMeta.isEmpty() && none { it.provider == enriched.provider && it.id == enriched.id }) {
+                add(enriched.copy(spotifyTrackId = spotifyId, resolutionState = TrackResolutionState.IDENTIFIED_METADATA_ONLY))
             }
         }
 
-        val infoMessage = if (candidatesResult.verified.isEmpty()) {
+        val infoMessage = if (verifiedWithMeta.isEmpty()) {
             "Identified '${enriched.title}'${enriched.artist.takeIf { it.isNotBlank() }?.let { " by $it" } ?: ""}. " +
-                "No permitted full-length download matched automatically; open details to attach an authorized HTTPS audio URL or browse open-access matches."
-        } else null
+                "Tap Find Playable Audio or attach an authorized HTTPS audio URL."
+        } else {
+            "Identified '${enriched.title}'${enriched.artist.takeIf { it.isNotBlank() }?.let { " by $it" } ?: ""} — ready to stream or download."
+        }
 
         CompositeSearchResults(
             tracks = combined,
@@ -232,7 +302,7 @@ class FsxPrecisionMusicEngine(
             resolvedLink = ResolvedLinkResult(
                 identifier = identifier,
                 primaryTrack = enriched.copy(spotifyTrackId = spotifyId),
-                authorizedDownloadCandidates = candidatesResult.verified,
+                authorizedDownloadCandidates = verifiedWithMeta,
                 uncertainCandidates = candidatesResult.uncertain,
                 providerErrors = providerErrors,
                 message = infoMessage,
@@ -255,8 +325,17 @@ class FsxPrecisionMusicEngine(
             mode != FsxEngineMode.DIRECT_URL_ONLY &&
             providerFilter.isEmpty()
 
+        val shouldQueryExtractor = mode != FsxEngineMode.ARCHIVE_ORG_ONLY &&
+            mode != FsxEngineMode.DIRECT_URL_ONLY &&
+            (providerFilter.isEmpty() || ProviderType.EXTRACTOR in providerFilter) &&
+            extractionAdapter.capabilityStatus() is ExtractionCapabilityStatus.Available
+
         val catalogDeferred = if (shouldQueryCatalog) {
             async { catalogSource!!.searchCatalog(rawQuery, limit = 15) }
+        } else null
+
+        val extractorDeferred = if (shouldQueryExtractor) {
+            async { extractionAdapter.searchPermittedMedia(rawQuery, limit = 6) }
         } else null
 
         val downloadableDeferreds = searchDownloadableProviders.map { provider ->
@@ -267,6 +346,15 @@ class FsxPrecisionMusicEngine(
             is FsxResult.Success -> cRes.data
             is FsxResult.Error -> {
                 errors[ProviderType.ITUNES_CATALOG] = cRes
+                emptyList()
+            }
+            else -> emptyList()
+        }
+
+        val extractedTracks = when (val eRes = extractorDeferred?.await()) {
+            is FsxResult.Success -> eRes.data.filter { it.canDownload && !it.isPreviewOnly }
+            is FsxResult.Error -> {
+                errors[ProviderType.EXTRACTOR] = eRes
                 emptyList()
             }
             else -> emptyList()
@@ -317,20 +405,39 @@ class FsxPrecisionMusicEngine(
             }
         }
 
-        val verifiedDownloadables = downloadableResults.filter { dl ->
+        val allDownloadableResults = downloadableResults + extractedTracks
+        val verifiedDownloadables = allDownloadableResults.filter { dl ->
             val topCatalog = matchedCatalog.firstOrNull()?.candidate
-            if (topCatalog == null || parsedInput.titleHint != null) {
+            if (dl.provider == ProviderType.EXTRACTOR) {
+                val qNorm = parsedInput.titleHint ?: rawQuery
+                val tQuery = TrackQuery(
+                    title = qNorm,
+                    artist = parsedInput.artistHint.orEmpty(),
+                    durationMs = topCatalog?.duration,
+                )
+                val evaluated = TrackMatcher.evaluate(tQuery, dl, matchWeights)
+                evaluated.confidence != MatchConfidence.REJECTED
+            } else if (topCatalog == null || parsedInput.titleHint != null) {
                 true
             } else {
                 // Keep directly matching open-access songs even if catalog top track differs
                 dl.title.normalizeForSearch().isNotBlank()
             }
+        }.map { dl ->
+            enrichTrackFromCatalogList(dl, matchedCatalog.map { it.candidate })
         }
 
-        val mergedList = deduplicateTracks(verifiedDownloadables + matchedCatalog.map { it.candidate })
+        val catalogFallbacks = matchedCatalog.map { it.candidate }.filter { cat ->
+            val fCat = TrackMatcher.foldForComparison(cat.title.normalizeForSearch())
+            verifiedDownloadables.none { dl ->
+                TrackMatcher.foldForComparison(dl.title.normalizeForSearch()) == fCat
+            }
+        }
+
+        val mergedList = deduplicateTracks(verifiedDownloadables + catalogFallbacks)
         val rankedTracks = rankTracks(rawQuery, mergedList)
         val uncertainMatches = if (parsedInput.titleHint != null && parsedInput.artistHint != null) {
-            TrackMatcher.rankAndFilter(matchQuery, downloadableResults, includeUncertain = true, weights = matchWeights)
+            TrackMatcher.rankAndFilter(matchQuery, allDownloadableResults, includeUncertain = true, weights = matchWeights)
                 .filter { it.confidence == MatchConfidence.CANDIDATE_UNCERTAIN || it.confidence == MatchConfidence.LOW }
         } else emptyList()
 
@@ -453,7 +560,7 @@ class FsxPrecisionMusicEngine(
         if (extractionAdapter.capabilityStatus() is ExtractionCapabilityStatus.Available) {
             when (val extRes = extractionAdapter.resolvePermittedTrack(canonical)) {
                 is FsxResult.Success -> rawCandidates += extRes.data.filter { it.canDownload && !it.isPreviewOnly }
-                is FsxResult.Error -> Unit
+                is FsxResult.Error -> errors[ProviderType.EXTRACTOR] = extRes
                 is FsxResult.Loading -> Unit
             }
         }
@@ -493,6 +600,56 @@ class FsxPrecisionMusicEngine(
         return (out.verified + out.uncertain).filter {
             !(it.candidate.provider == track.provider && it.candidate.id == track.id)
         }
+    }
+
+    suspend fun resolveActionableSourceForTrack(track: RemoteTrack): FsxResult<List<TrackMatchResult>> {
+        val canonical = toCanonicalRecording(track)
+        val out = searchDownloadableCandidates(canonical, emptyList())
+        val matches = (out.verified + out.uncertain)
+        return if (matches.isNotEmpty()) {
+            FsxResult.Success(matches)
+        } else {
+            out.errors.values.firstOrNull() ?: FsxResult.Error(
+                message = "No playable or downloadable audio source found for '${track.title}'.",
+                code = ErrorCode.NO_AUDIO_AVAILABLE,
+            )
+        }
+    }
+
+    private suspend fun enrichFromCatalogSafely(track: RemoteTrack): RemoteTrack =
+        runCatching { enrichFromCatalog(track) }.getOrDefault(track)
+
+    private fun enrichTrackFromCatalogList(
+        dl: RemoteTrack,
+        catalogList: List<RemoteTrack>,
+    ): RemoteTrack {
+        if (catalogList.isEmpty()) return dl
+        val query = TrackQuery(
+            title = dl.title,
+            artist = dl.artist,
+            album = dl.album,
+            durationMs = dl.duration,
+        )
+        val match = TrackMatcher.rankAndFilter(query, catalogList, includeUncertain = false, weights = matchWeights)
+            .firstOrNull {
+                it.confidence == MatchConfidence.EXACT_ISRC ||
+                    it.confidence == MatchConfidence.EXACT_ID ||
+                    it.confidence == MatchConfidence.HIGH
+            }?.candidate ?: return dl
+
+        return dl.copy(
+            album = dl.album ?: match.album,
+            albumArtist = dl.albumArtist ?: match.albumArtist,
+            artworkUrl = dl.artworkUrl ?: match.artworkUrl,
+            year = dl.year ?: match.year,
+            releaseDate = dl.releaseDate ?: match.releaseDate,
+            genre = dl.genre ?: match.genre,
+            isrc = dl.isrc ?: match.isrc,
+            trackNumber = dl.trackNumber ?: match.trackNumber,
+            discNumber = dl.discNumber ?: match.discNumber,
+            itunesTrackId = dl.itunesTrackId ?: match.itunesTrackId,
+            matchConfidence = if (dl.matchConfidence == MatchConfidence.UNVERIFIED) MatchConfidence.HIGH else dl.matchConfidence,
+        )
     }
 
     suspend fun diagnosticSnapshot(): EngineDiagnosticSnapshot = EngineDiagnosticSnapshot(

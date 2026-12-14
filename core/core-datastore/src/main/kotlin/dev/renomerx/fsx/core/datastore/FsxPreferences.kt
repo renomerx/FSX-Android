@@ -18,6 +18,8 @@ enum class StorageOrganizationMode { ARTIST_ALBUM, FLAT, ARTIST_ONLY }
 enum class AcquisitionMode { FSX_SMART_DOWNLOAD, MANUAL_SOURCE_SELECTION, ARCHIVE_ORG_ONLY, DIRECT_URL_ONLY }
 enum class DuplicatePolicy { SKIP_EXISTING, KEEP_BOTH_MANAGED }
 enum class ArtworkQualityPreference { HIGH_RES_600, STANDARD_300, NONE }
+enum class OnlinePlaybackQuality { AUTO, HIGH, DATA_SAVER }
+enum class PreferredAudioContainer { ORIGINAL_BEST, MP3, M4A_AAC, OPUS }
 
 interface FsxPreferences {
     val themeMode: Flow<FsxThemeMode>
@@ -158,6 +160,23 @@ interface FsxPreferences {
 
     val searchDebounceMs: Flow<Long>
     suspend fun setSearchDebounceMs(ms: Long)
+
+    val onlinePlaybackQuality: Flow<OnlinePlaybackQuality>
+    suspend fun setOnlinePlaybackQuality(quality: OnlinePlaybackQuality)
+
+    val wifiOnlyStreaming: Flow<Boolean>
+    suspend fun setWifiOnlyStreaming(wifiOnly: Boolean)
+
+    val playbackCacheMaxMb: Flow<Int>
+    suspend fun setPlaybackCacheMaxMb(maxMb: Int)
+
+    val preferredAudioContainer: Flow<PreferredAudioContainer>
+    suspend fun setPreferredAudioContainer(container: PreferredAudioContainer)
+
+    val lastRuntimeUpdateAtMs: Flow<Long>
+    suspend fun setLastRuntimeUpdate(version: String, updatedAtMs: Long)
+
+    val lastRuntimeUpdateVersion: Flow<String>
 
     suspend fun migrateLegacyAcquisitionPreferences()
 }

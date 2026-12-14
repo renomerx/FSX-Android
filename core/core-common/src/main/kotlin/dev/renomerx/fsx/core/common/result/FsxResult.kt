@@ -84,7 +84,12 @@ enum class ErrorCode {
     INVALID_ARTWORK,
     DUPLICATE_DOWNLOAD,
     INTERRUPTED_IMPORT,
-    PROCESSING_FAILED;
+    PROCESSING_FAILED,
+    RUNTIME_NOT_READY,
+    UNSUPPORTED_ABI,
+    RUNTIME_UPDATE_FAILED,
+    EXTRACTION_FAILED,
+    CACHE_ERROR;
 
     val isRetryable: Boolean
         get() = when (this) {
@@ -112,6 +117,11 @@ enum class ErrorCode {
             DUPLICATE_DOWNLOAD,
             INTERRUPTED_IMPORT,
             PROCESSING_FAILED,
+            RUNTIME_NOT_READY,
+            UNSUPPORTED_ABI,
+            RUNTIME_UPDATE_FAILED,
+            EXTRACTION_FAILED,
+            CACHE_ERROR,
             UNKNOWN -> false
         }
 
@@ -145,6 +155,11 @@ enum class ErrorCode {
             DUPLICATE_DOWNLOAD -> cleanDetail ?: "This recording is already in your library or active download queue."
             INTERRUPTED_IMPORT -> cleanDetail ?: "Previous file import was interrupted and can be resumed or reconciled."
             PROCESSING_FAILED -> cleanDetail ?: "Audio processing failed; try preserving original format."
+            RUNTIME_NOT_READY -> cleanDetail ?: "Media extraction runtime is initializing or not ready yet."
+            UNSUPPORTED_ABI -> cleanDetail ?: "This device CPU architecture does not support bundled extraction binaries."
+            RUNTIME_UPDATE_FAILED -> cleanDetail ?: "Extractor runtime update failed; existing runtime remains intact."
+            EXTRACTION_FAILED -> cleanDetail ?: "Media source could not be extracted or is unavailable."
+            CACHE_ERROR -> cleanDetail ?: "Playback cache encountered an error and was safely reset."
             UNKNOWN -> cleanDetail ?: "Something went wrong. Please try again."
         }
     }

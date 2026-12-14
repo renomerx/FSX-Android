@@ -4,12 +4,25 @@
  */
 package dev.renomerx.fsx.core.provider
 
+enum class TrackResolutionState {
+    IDENTIFIED_METADATA_ONLY,
+    STREAM_READY,
+    DOWNLOAD_READY,
+    NEEDS_USER_SELECTION,
+    RUNTIME_UNAVAILABLE,
+    UNAVAILABLE,
+}
+
 data class AudioFormatOption(
     val format: String,
     val quality: AudioQuality,
     val bitrateKbps: Int? = null,
     val fileSizeBytes: Long? = null,
     val downloadUrl: String,
+    val formatId: String? = null,
+    val codec: String? = null,
+    val sampleRateHz: Int? = null,
+    val isAudioOnly: Boolean = true,
 )
 
 data class RemoteTrack(
@@ -48,6 +61,12 @@ data class RemoteTrack(
     val bitrateKbps : Int? = null,
     val fileSizeBytes: Long? = null,
     val contributingArtists: List<String> = emptyList(),
+    val resolutionState: TrackResolutionState = TrackResolutionState.IDENTIFIED_METADATA_ONLY,
+    val sourcePlatform: String? = null,
+    val streamFormatLabel: String? = null,
+    val supportsOnlinePlayback: Boolean = canStream && !isPreviewOnly,
+    val extractorTargetUrl: String? = null,
+    val preferredFormatId: String? = null,
 )
 
 /**
@@ -85,6 +104,7 @@ enum class ProviderType {
     ARCHIVE_ORG,
     JAMENDO,
     DIRECT_URL,
+    EXTRACTOR,
     LOCAL,
     UNKNOWN;
 
@@ -96,6 +116,7 @@ enum class ProviderType {
             "ARCHIVE_ORG" -> ARCHIVE_ORG
             "JAMENDO" -> JAMENDO
             "DIRECT_URL" -> DIRECT_URL
+            "EXTRACTOR", "YTDLP", "YTDLP_EXTRACTOR" -> EXTRACTOR
             "LOCAL", "LOCAL_IMPORT" -> LOCAL
             else -> UNKNOWN
         }
