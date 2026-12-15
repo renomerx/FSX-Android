@@ -312,7 +312,7 @@ class ManagedSubprocessRunner(
                     }
                 }
 
-                watchdogFuture = watchdogExecutor.scheduleAtFixedRate(
+                watchdogFuture = watchdogExecutor.scheduleWithFixedDelay(
                     {
                         if (handle.processCompleted.get() || handle.terminated.get()) return@scheduleAtFixedRate
                         if (!isProcessAlive(process)) {

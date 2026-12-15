@@ -4,7 +4,9 @@
  */
 package dev.renomerx.fsx.core.extractor
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -1060,6 +1062,9 @@ class YoutubeDlExtractionRuntime internal constructor(
     }
 
     private fun networkContextSnapshot(): String = runCatching {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE) != PackageManager.PERMISSION_GRANTED) {
+            return@runCatching "accessNetworkStatePermission=missing"
+        }
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
             ?: return@runCatching "connectivityManager=unavailable"
         val network = connectivity.activeNetwork
