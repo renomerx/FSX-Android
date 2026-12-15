@@ -352,7 +352,7 @@ class ManagedSubprocessRunnerTest {
         val started = CountDownLatch(2)
         val handles = Collections.synchronizedMap(mutableMapOf<String, FakeProcess>())
         val runner = ManagedSubprocessRunner(Dispatchers.IO) { spec ->
-            FakeProcess(waitMillis = 350L).also {
+            FakeProcess(waitMillis = 5_000L).also {
                 handles[spec.operationKey!!] = it
                 started.countDown()
             }
@@ -363,11 +363,13 @@ class ManagedSubprocessRunnerTest {
         val download = async {
             runner.run(SubprocessSpec("download", ExtractionOperationType.DOWNLOAD, listOf("fixture"), operationKey = "download"))
         }
-        assertThat(started.await(2, TimeUnit.SECONDS)).isTrue()
+        check(started.await(2, TimeUnit.SECONDS)) { "Both fake subprocesses must start before cancellation" }
         withTimeout(2_000L) {
             while (runner.activeProcessCount() < 2) delay(5L)
         }
-        assertThat(runner.cancelByOperationKey("play", "test_cancel")).isTrue()
+        check(runner.cancelByOperationKey("play", "test_cancel")) {
+            "Registered playback operation key must find its independent subprocess"
+        }
         val playOut = playback.await()
         assertThat(playOut).isInstanceOf(SubprocessOutcome.Cancelled::class.java)
         assertThat(handles["download"]!!.destroyCount()).isEqualTo(0)
