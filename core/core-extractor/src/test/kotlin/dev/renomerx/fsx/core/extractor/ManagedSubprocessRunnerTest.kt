@@ -78,14 +78,12 @@ class ManagedSubprocessRunnerTest {
 
         init {
             onStart?.invoke()
-            Thread {
-                if (!throwInterruptedIoOnDestroy && waitMillis > 0L) {
+            if (!throwInterruptedIoOnDestroy && waitMillis > 0L) {
+                Thread {
                     latch.await(waitMillis, TimeUnit.MILLISECONDS)
-                }
-                if (!throwInterruptedIoOnDestroy) {
                     latch.countDown()
-                }
-            }.apply { isDaemon = true }.start()
+                }.apply { isDaemon = true }.start()
+            }
         }
 
         override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
@@ -364,7 +362,9 @@ class ManagedSubprocessRunnerTest {
         val download = async {
             runner.run(SubprocessSpec("download", ExtractionOperationType.DOWNLOAD, listOf("fixture"), operationKey = "download"))
         }
-        check(started.await(10, TimeUnit.SECONDS)) { "Both fake subprocesses must start before cancellation" }
+        withTimeout(10_000L) {
+            while (started.count > 0L) delay(5L)
+        }
         withTimeout(2_000L) {
             while (runner.activeProcessCount() < 2) delay(5L)
         }
