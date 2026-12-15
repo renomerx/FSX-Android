@@ -632,6 +632,8 @@ class ExtractionRuntimeManager @Inject constructor(
                             "stdoutComplete=${m.stdoutComplete} stderrComplete=${m.stderrComplete} " +
                             "truncated=${m.stdoutTruncated}/${m.stderrTruncated} " +
                             "code=${m.outcomeCode ?: "OK"} ${m.cancelOrTimeoutSuffix()} " +
+                            "requestedHost=${m.requestedHostname ?: "unknown"} failingHost=${m.failingHostname ?: "not-emitted"} " +
+                            "networkFailure=${m.networkFailureKind ?: "unclassified"} network=${m.networkContext ?: "not-captured"} " +
                             "stderr=${ManagedSubprocessRunner.sanitizeForLogs(m.boundedStderrTail)}"
                     )
                 }
@@ -905,8 +907,16 @@ class ExtractionRuntimeManager @Inject constructor(
                     DiagnosticCheckResult(
                         component = DiagnosticComponent.FFMPEG_PROCESSING,
                         label = "FFmpeg Processing",
-                        status = ComponentCheckStatus.DEGRADED,
-                        summary = "FFmpeg $detail; conversion and FFprobe verification not exercised",
+                        status = if (encOut is SubprocessOutcome.Completed && encOut.exitCode == 0) {
+                            ComponentCheckStatus.NOT_CHECKED
+                        } else {
+                            ComponentCheckStatus.DEGRADED
+                        },
+                        summary = if (encOut is SubprocessOutcome.Completed && encOut.exitCode == 0) {
+                            "FFmpeg $detail; actual conversion and FFprobe verification have not been tested"
+                        } else {
+                            "FFmpeg binary runs, but encoder capability enumeration failed; audio conversion remains unverified"
+                        },
                         durationMs = out.telemetry.executionDurationMs,
                         checkedAtMs = System.currentTimeMillis(),
                         detail = ver,
@@ -946,6 +956,8 @@ class ExtractionRuntimeManager @Inject constructor(
             add("--skip-download")
             add("--no-update")
             add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
+            paths.quickJsBin?.let { add("--js-runtimes"); add("quickjs:${it.absolutePath}") }
+            paths.ffmpegBin?.let { add("--ffmpeg-location"); add(it.absolutePath) }
             add("--socket-timeout"); add("10")
             add("ytsearch1:kevin macleod")
         }

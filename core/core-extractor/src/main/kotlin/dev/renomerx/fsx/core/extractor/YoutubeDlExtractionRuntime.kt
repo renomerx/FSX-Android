@@ -5,6 +5,9 @@
 package dev.renomerx.fsx.core.extractor
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.renomerx.fsx.core.common.extensions.redactUrlForLogs
 import dev.renomerx.fsx.core.common.result.ErrorCode
@@ -156,7 +159,9 @@ class YoutubeDlExtractionRuntime internal constructor(
         }
 
         return runDeduplicated(inFlightSearches, cacheKey) {
-            executeSearchInternal(cleanQuery, boundedLimit, cacheKey)
+            retryTransientRead {
+                executeSearchInternal(cleanQuery, boundedLimit, cacheKey)
+            }
         }
     }
 
@@ -195,6 +200,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--skip-download")
                     add("--no-update")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
+                    addYtDlpRuntimeOptions(paths)
                     add("--socket-timeout"); add("12")
                     add("ytsearch$boundedLimit:$cleanQuery")
                 }
@@ -270,9 +276,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--skip-download")
                     add("--no-update")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
-                    paths.quickJsBin?.let { qjs ->
-                        add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
-                    }
+                    addYtDlpRuntimeOptions(paths)
                     add("--socket-timeout"); add("12")
                     add(validUrl)
                 }
@@ -281,6 +285,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     operationType = ExtractionOperationType.INSPECT_URL,
                     command = cmd,
                     environment = paths.ytdlpEnvironment,
+                    diagnosticHostHint = runCatching { java.net.URI(validUrl).host }.getOrNull(),
                     budget = budget,
                 )
                 val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
@@ -381,9 +386,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--skip-download")
                     add("--no-update")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
-                    paths.quickJsBin?.let { qjs ->
-                        add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
-                    }
+                    addYtDlpRuntimeOptions(paths)
                     add("--socket-timeout"); add("12")
                     add(validUrl)
                 }
@@ -392,6 +395,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     operationType = ExtractionOperationType.RESOLVE_STREAM,
                     command = cmd,
                     environment = paths.ytdlpEnvironment,
+                    diagnosticHostHint = runCatching { java.net.URI(validUrl).host }.getOrNull(),
                     budget = budget,
                 )
                 val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
@@ -523,12 +527,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--newline")
                     add("--no-update")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
-                    paths.quickJsBin?.let { qjs ->
-                        add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
-                    }
-                    paths.ffmpegBin?.let { ff ->
-                        add("--ffmpeg-location"); add(ff.absolutePath)
-                    }
+                    addYtDlpRuntimeOptions(paths)
                     add("--socket-timeout"); add("20")
                     add("--retries"); add("2")
                     add("--fragment-retries"); add("2")
@@ -863,7 +862,11 @@ class YoutubeDlExtractionRuntime internal constructor(
             currentCoroutineContext().ensureActive()
             val res = block()
             if (res !is FsxResult.Error || attempt >= maxRetries) return res
-            val retryable = res.code == ErrorCode.TIMEOUT || res.code == ErrorCode.NETWORK_ERROR
+            // Only retry positively identified transient resolver/connection failures. Do not
+            // turn queue exhaustion, overall deadlines, TLS validation, authorization, or
+            // unsupported media into a longer second attempt.
+            val retryable = res.code == ErrorCode.NETWORK_ERROR &&
+                YtDlpOutputParser.isTransientNetworkFailure(res.message)
             if (!retryable) return res
             attempt++
             val jitterMs = Random.nextLong(100L, 350L)
@@ -1034,6 +1037,13 @@ class YoutubeDlExtractionRuntime internal constructor(
             stdoutTruncated = telemetry.stdoutTruncated,
             stderrTruncated = telemetry.stderrTruncated,
             boundedStderrTail = ManagedSubprocessRunner.sanitizeForLogs(telemetry.sanitizedStderrTail),
+            failingHostname = YtDlpOutputParser.extractHostname(telemetry.sanitizedStderrTail)
+                ?.let(ManagedSubprocessRunner::sanitizeHostname),
+            requestedHostname = telemetry.requestedHostname,
+            networkFailureKind = YtDlpOutputParser.networkFailureKind(telemetry.sanitizedStderrTail),
+            networkContext = if (outcomeCode == ErrorCode.NETWORK_ERROR || outcomeCode == ErrorCode.TIMEOUT) {
+                networkContextSnapshot()
+            } else null,
         )
         runtimeManager.recordInvocationMetric(metric)
         Timber.d(
@@ -1042,6 +1052,41 @@ class YoutubeDlExtractionRuntime internal constructor(
                 "parser=$parserOutcome cand=$filteredCount/$rawCount code=${metric.outcomeCode ?: "OK"}"
         )
     }
+
+    /** Matches youtubedl-android 0.18.1 execute() defaults while retaining the managed process lifecycle. */
+    private fun MutableList<String>.addYtDlpRuntimeOptions(paths: VerifiedRuntimePaths) {
+        paths.quickJsBin?.let { add("--js-runtimes"); add("quickjs:${it.absolutePath}") }
+        paths.ffmpegBin?.let { add("--ffmpeg-location"); add(it.absolutePath) }
+    }
+
+    private fun networkContextSnapshot(): String = runCatching {
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            ?: return@runCatching "connectivityManager=unavailable"
+        val network = connectivity.activeNetwork
+        val processProxyEnv = listOf("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+            .any { !System.getenv(it).isNullOrBlank() }
+        if (network == null) {
+            return@runCatching "activeNetwork=none processProxyEnv=$processProxyEnv"
+        }
+        val capabilities = connectivity.getNetworkCapabilities(network)
+        val links = connectivity.getLinkProperties(network)
+        val transports = buildList {
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) add("wifi")
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) add("cellular")
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) add("ethernet")
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) add("vpn")
+        }.ifEmpty { listOf("other_or_unknown") }
+        val privateDns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            links?.isPrivateDnsActive?.toString() ?: "unknown"
+        } else {
+            "unsupported_api"
+        }
+        "activeNetwork=present internet=${capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true} " +
+            "validated=${capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true} " +
+            "transports=${transports.joinToString("+")} privateDnsActive=$privateDns " +
+            "dnsServerCount=${links?.dnsServers?.size ?: 0} androidProxyConfigured=${links?.httpProxy != null} " +
+            "processProxyEnvConfigured=$processProxyEnv"
+    }.getOrElse { "networkSnapshot=failed(${it.javaClass.simpleName})" }
 
     private fun newCorrId(prefix: String): String =
         "${prefix}_${UUID.randomUUID().toString().take(8)}"

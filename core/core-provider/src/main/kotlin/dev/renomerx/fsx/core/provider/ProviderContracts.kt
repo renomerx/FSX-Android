@@ -207,6 +207,12 @@ data class ExtractionInvocationMetric(
     val stdoutTruncated: Boolean = false,
     val stderrTruncated: Boolean = false,
     val boundedStderrTail: String = "",
+    /** Explicitly parsed remote host only; no URL paths, queries, credentials, or user data. */
+    val failingHostname: String? = null,
+    val requestedHostname: String? = null,
+    val networkFailureKind: String? = null,
+    /** Coarse state snapshot (transport/validated/private-DNS/dns-count/proxy presence only). */
+    val networkContext: String? = null,
 )
 
 data class ExtractionRuntimeDiagnostics(

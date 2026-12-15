@@ -72,6 +72,8 @@ data class SubprocessSpec(
     val environment: Map<String, String> = emptyMap(),
     val workingDir: File? = null,
     val operationKey: String? = null,
+    /** Sanitized host of a user-selected HTTPS target; never includes URL path or query data. */
+    val diagnosticHostHint: String? = null,
     val budget: SubprocessTimeoutBudget = SubprocessTimeoutBudget(
         queueWaitTimeoutMs = 10_000L,
         coldStartupGraceMs = 15_000L,
@@ -106,6 +108,7 @@ data class SubprocessTelemetry(
     val timeoutOrigin: String? = null,
     val sanitizedStdoutTail: String = "",
     val sanitizedStderrTail: String = "",
+    val requestedHostname: String? = null,
 )
 
 sealed interface SubprocessOutcome {
@@ -258,6 +261,7 @@ class ManagedSubprocessRunner(
                     stdoutTruncated = false,
                     stderrTruncated = false,
                     sanitizedStderrTail = sanitizeForLogs(t.message.orEmpty()),
+                    requestedHostname = spec.diagnosticHostHint?.let { sanitizeHostname(it) },
                 )
                 return@withContext SubprocessOutcome.SpawnFailed(t, telemetry)
             }
@@ -417,6 +421,7 @@ class ManagedSubprocessRunner(
                     timeoutOrigin = timeoutOrigin,
                     sanitizedStdoutTail = sanitizeForLogs(stdoutText.takeLast(512)),
                     sanitizedStderrTail = sanitizeForLogs(stderrText.takeLast(512)),
+                    requestedHostname = spec.diagnosticHostHint?.let { sanitizeHostname(it) },
                 )
 
                 when {
@@ -656,6 +661,12 @@ class ManagedSubprocessRunner(
             "(?i)\\b(cookie|authorization|bearer|token|signature|sig|password|passwd|secret)([\\s=:]+)(?:bearer[\\s]+)?[^\\s,;]+",
         )
         private val PRIVATE_PATH_REGEX = Regex("/(?:data/user(?:_de)?/\\d+|home/[^/]+)(?:/[^\\s]*)?", RegexOption.IGNORE_CASE)
+        private val HOSTNAME_REGEX = Regex("(?i)^(?:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|\\[[0-9a-f:]+])$")
+
+        fun sanitizeHostname(raw: String): String? {
+            val host = raw.trim().trimEnd('.').lowercase()
+            return host.takeIf { it.length <= 253 && HOSTNAME_REGEX.matches(it) }
+        }
 
         fun sanitizeForLogs(raw: String): String {
             if (raw.isBlank()) return ""

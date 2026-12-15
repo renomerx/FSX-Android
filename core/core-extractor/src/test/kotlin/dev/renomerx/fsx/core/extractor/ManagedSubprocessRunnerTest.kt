@@ -254,6 +254,7 @@ class ManagedSubprocessRunnerTest {
                 correlationId = "quiet-inspection",
                 operationType = ExtractionOperationType.INSPECT_URL,
                 command = listOf("yt-dlp", "--dump-single-json"),
+                diagnosticHostHint = "WWW.YouTube.com.",
                 budget = SubprocessTimeoutBudget(
                     queueWaitTimeoutMs = 500L,
                     coldStartupGraceMs = 40L,
@@ -265,6 +266,7 @@ class ManagedSubprocessRunnerTest {
         )
         assertThat(out).isInstanceOf(SubprocessOutcome.Completed::class.java)
         assertThat(out.telemetry.executionDurationMs).isAtLeast(200L)
+        assertThat(out.telemetry.requestedHostname).isEqualTo("www.youtube.com")
         assertThat(runner.activeProcessCount()).isEqualTo(0)
     }
 
