@@ -182,6 +182,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = if (isCold) 18_000L else 8_000L,
                 inactivityTimeoutMs = 18_000L,
                 overallDeadlineMs = if (isCold) 42_000L else 28_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY,
             )
 
             return withPermitBounded(searchSemaphore, budget.queueWaitTimeoutMs, "search_queue") { queueWaitMs ->
@@ -257,6 +258,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = if (isCold) 20_000L else 9_000L,
                 inactivityTimeoutMs = 20_000L,
                 overallDeadlineMs = if (isCold) 45_000L else 30_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY,
             )
 
             return withPermitBounded(inspectSemaphore, budget.queueWaitTimeoutMs, "inspect_queue") { queueWaitMs ->
@@ -367,6 +369,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = if (isCold) 18_000L else 8_000L,
                 inactivityTimeoutMs = 18_000L,
                 overallDeadlineMs = if (isCold) 40_000L else 28_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY,
             )
 
             return withPermitBounded(streamSemaphore, budget.queueWaitTimeoutMs, "stream_queue") { queueWaitMs ->
@@ -406,6 +409,12 @@ class YoutubeDlExtractionRuntime internal constructor(
                             correlationId = corrId,
                         )
                     }
+                    is SubprocessOutcome.OutputLimitExceeded -> FsxResult.Error(
+                        "Stream resolver output exceeded its safe size limit.", code = ErrorCode.PARSE_ERROR, correlationId = corrId,
+                    )
+                    is SubprocessOutcome.OutputReadFailed -> FsxResult.Error(
+                        "Stream resolver output was interrupted before completion.", code = ErrorCode.PARSE_ERROR, correlationId = corrId,
+                    )
                     is SubprocessOutcome.SpawnFailed -> {
                         recordMetric(outcome.telemetry, "spawn_failed", 0, 0, ErrorCode.RUNTIME_NOT_READY, outcome.cause.message.orEmpty())
                         FsxResult.Error(
@@ -492,6 +501,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = 25_000L,
                 inactivityTimeoutMs = 45_000L,
                 overallDeadlineMs = 10 * 60_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.PROGRESS_ACTIVITY,
             )
 
             return withPermitBounded(downloadSemaphore, budget.queueWaitTimeoutMs, "download_queue") { queueWaitMs ->
@@ -570,6 +580,8 @@ class YoutubeDlExtractionRuntime internal constructor(
                     budget = budget,
                     redirectErrorStream = false,
                     onStdoutLine = lineHandler,
+                    progressLinePredicate = { line -> line.startsWith("[download]") &&
+                        YtDlpOutputParser.parseProgressLine(line, -1f, -1L) != null },
                     onStderrLine = { errLine ->
                         if (errLine.startsWith("[download]")) {
                             lineHandler(errLine)
@@ -592,6 +604,12 @@ class YoutubeDlExtractionRuntime internal constructor(
                             correlationId = corrId,
                         )
                     }
+                    is SubprocessOutcome.OutputLimitExceeded -> FsxResult.Error(
+                        "Download log output exceeded its safe size limit.", code = ErrorCode.EXTRACTION_FAILED, correlationId = corrId,
+                    )
+                    is SubprocessOutcome.OutputReadFailed -> FsxResult.Error(
+                        "Download output was interrupted before completion.", code = ErrorCode.EXTRACTION_FAILED, correlationId = corrId,
+                    )
                     is SubprocessOutcome.SpawnFailed -> {
                         recordMetric(outcome.telemetry, "spawn_failed", 0, 0, ErrorCode.RUNTIME_NOT_READY, outcome.cause.message.orEmpty())
                         FsxResult.Error(
@@ -678,6 +696,7 @@ class YoutubeDlExtractionRuntime internal constructor(
             coldStartupGraceMs = 15_000L,
             inactivityTimeoutMs = 45_000L,
             overallDeadlineMs = 180_000L,
+            inactivityPolicy = SubprocessInactivityPolicy.FILE_GROWTH,
         )
 
         return withPermitBounded(ffmpegSemaphore, budget.queueWaitTimeoutMs, "ffmpeg_queue") { queueWaitMs ->
@@ -711,6 +730,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 add(outputPath)
             }
 
+            val outFile = File(outputPath)
             val spec = SubprocessSpec(
                 correlationId = corrId,
                 operationType = ExtractionOperationType.FFMPEG_TRANSCODE,
@@ -719,10 +739,10 @@ class YoutubeDlExtractionRuntime internal constructor(
                 operationKey = jobId,
                 budget = budget,
                 redirectErrorStream = true,
+                progressFile = outFile,
             )
 
             val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
-            val outFile = File(outputPath)
             when (outcome) {
                 is SubprocessOutcome.Completed -> {
                     if (outcome.exitCode == 0 && outFile.exists() && outFile.length() > 512L) {
@@ -749,6 +769,10 @@ class YoutubeDlExtractionRuntime internal constructor(
                 is SubprocessOutcome.SpawnFailed -> {
                     outFile.delete()
                     FsxResult.Error("FFmpeg spawn failed: ${outcome.cause.message}", cause = outcome.cause, code = ErrorCode.PROCESSING_FAILED, correlationId = corrId)
+                }
+                is SubprocessOutcome.OutputLimitExceeded, is SubprocessOutcome.OutputReadFailed -> {
+                    outFile.delete()
+                    FsxResult.Error("FFmpeg output could not be completely captured.", code = ErrorCode.PROCESSING_FAILED, correlationId = corrId)
                 }
             }
         }
@@ -869,6 +893,12 @@ class YoutubeDlExtractionRuntime internal constructor(
                     correlationId = corrId,
                 )
             }
+            is SubprocessOutcome.OutputLimitExceeded -> FsxResult.Error(
+                "Extractor JSON output exceeded its safe size limit.", code = ErrorCode.PARSE_ERROR, correlationId = corrId,
+            )
+            is SubprocessOutcome.OutputReadFailed -> FsxResult.Error(
+                "Extractor output was interrupted before it could be parsed.", code = ErrorCode.PARSE_ERROR, correlationId = corrId,
+            )
             is SubprocessOutcome.SpawnFailed -> {
                 recordMetric(outcome.telemetry, "spawn_failed", 0, 0, ErrorCode.RUNTIME_NOT_READY, outcome.cause.message.orEmpty())
                 FsxResult.Error(
@@ -999,6 +1029,11 @@ class YoutubeDlExtractionRuntime internal constructor(
             timeoutOrigin = telemetry.timeoutOrigin,
             outcomeCode = outcomeCode,
             summary = ManagedSubprocessRunner.sanitizeForLogs(summary),
+            stdoutComplete = telemetry.stdoutComplete,
+            stderrComplete = telemetry.stderrComplete,
+            stdoutTruncated = telemetry.stdoutTruncated,
+            stderrTruncated = telemetry.stderrTruncated,
+            boundedStderrTail = ManagedSubprocessRunner.sanitizeForLogs(telemetry.sanitizedStderrTail),
         )
         runtimeManager.recordInvocationMetric(metric)
         Timber.d(

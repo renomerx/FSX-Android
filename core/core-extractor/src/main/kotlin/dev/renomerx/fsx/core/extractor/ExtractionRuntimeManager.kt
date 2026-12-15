@@ -53,7 +53,7 @@ data class VerifiedRuntimePaths(
 /**
  * Application-scoped manager owning asynchronous initialization, native binary verification,
  * controlled OTA updates with rollback protection, bounded telemetry ring buffer, and
- * 7-component operational diagnostics for Python, yt-dlp, FFmpeg, FFprobe, and Media3.
+ * operation-specific operational diagnostics for Python, yt-dlp, FFmpeg, FFprobe, and Media3.
  */
 @Singleton
 class ExtractionRuntimeManager @Inject constructor(
@@ -112,7 +112,46 @@ class ExtractionRuntimeManager @Inject constructor(
             val snapshotList = recentMetricsBuffer.toList()
             val cur = _state.value
             val isFailure = metric.outcomeCode != null && metric.outcomeCode != ErrorCode.CANCELLED
+            val affectedComponent = if (isFailure) when (metric.operationType) {
+                "SEARCH" -> DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY
+                "INSPECT_URL" -> DiagnosticComponent.DETAILED_MEDIA_INSPECTION
+                "RESOLVE_STREAM" -> DiagnosticComponent.MEDIA3_PLAYBACK
+                "DOWNLOAD" -> DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION
+                "FFMPEG_PROBE", "FFMPEG_TRANSCODE" -> DiagnosticComponent.FFMPEG_PROCESSING
+                else -> null
+            } else null
+            val affectedLabel = when (affectedComponent) {
+                DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY -> "Live Candidate Discovery"
+                DiagnosticComponent.DETAILED_MEDIA_INSPECTION -> "Detailed Media Inspection"
+                DiagnosticComponent.MEDIA3_PLAYBACK -> "Media3 Playback & Stream Resolution"
+                DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION -> "Authorized Audio Acquisition"
+                DiagnosticComponent.FFMPEG_PROCESSING -> "FFmpeg Processing"
+                else -> ""
+            }
+            val checks = if (affectedComponent == null) cur.componentChecks else {
+                val failureSummary = "Recent ${metric.operationType} failed (${metric.outcomeCode}); ${metric.summary}"
+                val matching = cur.componentChecks.any { it.component == affectedComponent }
+                val updated = cur.componentChecks.map { check ->
+                    if (check.component == affectedComponent) check.copy(
+                        label = affectedLabel,
+                        status = ComponentCheckStatus.DEGRADED,
+                        summary = failureSummary,
+                        checkedAtMs = metric.startedAtMs,
+                    ) else check
+                }
+                if (matching) updated else updated + DiagnosticCheckResult(
+                    component = affectedComponent,
+                    label = affectedLabel,
+                    status = ComponentCheckStatus.DEGRADED,
+                    summary = failureSummary,
+                    checkedAtMs = metric.startedAtMs,
+                )
+            }
             _state.value = cur.copy(
+                initState = if (affectedComponent != null && cur.initState == RuntimeInitState.READY) RuntimeInitState.DEGRADED else cur.initState,
+                healthState = if (affectedComponent != null && cur.healthState == RuntimeHealthState.OPERATIONAL) RuntimeHealthState.DEGRADED else cur.healthState,
+                statusMessage = if (affectedComponent != null) "$affectedLabel has a recent failed operation (${metric.outcomeCode})" else cur.statusMessage,
+                componentChecks = checks,
                 recentMetrics = snapshotList,
                 lastFailureReason = if (isFailure) "${metric.operationType}: ${metric.summary}" else cur.lastFailureReason,
                 lastFailureAtMs = if (isFailure) metric.startedAtMs else cur.lastFailureAtMs,
@@ -241,7 +280,7 @@ class ExtractionRuntimeManager @Inject constructor(
         }
 
     /**
-     * Executes genuine independent verification across all 7 runtime components.
+     * Executes independent checks; unexercised end-to-end capabilities remain explicitly NOT_CHECKED.
      * Binary unpacking alone never yields [RuntimeHealthState.OPERATIONAL].
      */
     suspend fun runDiagnostics(
@@ -282,13 +321,13 @@ class ExtractionRuntimeManager @Inject constructor(
                 val (ffmpegCheck, detectedFfmpegVer) = checkFfmpegProcessing(corrId, paths, runner)
                 checks += ffmpegCheck
 
-                // 5. Supported media info retrieval (live probe if requested)
-                val mediaInfoCheck = if (includeNetworkProbe && ytdlpCheck.status == ComponentCheckStatus.PASSED) {
-                    checkMediaInfoRetrieval(corrId, paths, runner)
+                // 5. Live candidate discovery (network probe only when explicitly requested)
+                val candidateDiscoveryCheck = if (includeNetworkProbe && ytdlpCheck.status == ComponentCheckStatus.PASSED) {
+                    checkLiveCandidateDiscovery(corrId, paths, runner)
                 } else {
                     DiagnosticCheckResult(
-                        component = DiagnosticComponent.MEDIA_INFO_RETRIEVAL,
-                        label = "Media Info Retrieval",
+                        component = DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY,
+                        label = "Live Candidate Discovery",
                         status = if (ytdlpCheck.status == ComponentCheckStatus.PASSED) ComponentCheckStatus.NOT_CHECKED else ComponentCheckStatus.FAILED,
                         summary = if (ytdlpCheck.status == ComponentCheckStatus.PASSED) {
                             "Network probe skipped (offline or local check mode)."
@@ -298,15 +337,37 @@ class ExtractionRuntimeManager @Inject constructor(
                         checkedAtMs = System.currentTimeMillis(),
                     )
                 }
-                checks += mediaInfoCheck
+                checks += candidateDiscoveryCheck
+                checks += untestedCapability(
+                    DiagnosticComponent.DETAILED_MEDIA_INSPECTION,
+                    "Detailed Media Inspection",
+                    "No selected, known-permitted media fixture was inspected in this diagnostic run",
+                )
 
-                // 6. Authorized full-length audio acquisition readiness
-                val acquisitionCheck = checkAuthorizedAcquisitionCapability(paths, mediaInfoCheck)
+                // 6. Full-length authorized acquisition is deliberately not inferred from search.
+
+                val acquisitionCheck = checkAuthorizedAcquisitionCapability(paths, candidateDiscoveryCheck)
                 checks += acquisitionCheck
+                checks += untestedCapability(
+                    DiagnosticComponent.FFPROBE_VERIFICATION,
+                    "FFprobe Verification",
+                    if (paths.ffprobeBin != null) "FFprobe binary present; real media verification has not run" else "FFprobe binary unavailable",
+                    status = if (paths.ffprobeBin != null) ComponentCheckStatus.NOT_CHECKED else ComponentCheckStatus.DEGRADED,
+                )
+                checks += untestedCapability(
+                    DiagnosticComponent.METADATA_INJECTION,
+                    "Embedded Metadata & Artwork",
+                    "No completed audio file was available for metadata/artwork round-trip verification",
+                )
 
-                // 7. Media3 playback & cache readiness
+                // Media3 cache readiness is not audible playback verification.
                 val playbackCheck = checkMedia3PlaybackReadiness()
                 checks += playbackCheck
+                checks += untestedCapability(
+                    DiagnosticComponent.OFFLINE_LIBRARY_PUBLICATION,
+                    "Offline Library Publication",
+                    "No acquisition was published and reopened for offline playback",
+                )
 
                 val coreFailed = pyCheck.status == ComponentCheckStatus.FAILED ||
                     ytdlpCheck.status == ComponentCheckStatus.FAILED ||
@@ -314,7 +375,7 @@ class ExtractionRuntimeManager @Inject constructor(
                 val anyDegradedOrFailed = checks.any {
                     it.status == ComponentCheckStatus.FAILED || it.status == ComponentCheckStatus.DEGRADED
                 }
-                val liveNotVerified = mediaInfoCheck.status == ComponentCheckStatus.NOT_CHECKED
+                val anyCriticalNotTested = checks.any { it.status == ComponentCheckStatus.NOT_CHECKED }
 
                 val (finalInitState, finalHealthState, summaryMsg) = when {
                     coreFailed -> Triple(
@@ -329,15 +390,15 @@ class ExtractionRuntimeManager @Inject constructor(
                         checks.firstOrNull { it.status == ComponentCheckStatus.FAILED || it.status == ComponentCheckStatus.DEGRADED }?.summary
                             ?: "Runtime operational with degraded component(s).",
                     )
-                    liveNotVerified -> Triple(
+                    anyCriticalNotTested -> Triple(
                         RuntimeInitState.INITIALIZED,
                         RuntimeHealthState.INITIALIZED,
-                        "Local Python/yt-dlp/FFmpeg passed; run live probe to confirm network extraction.",
+                        "Runtime components initialized; one or more end-to-end capabilities remain untested.",
                     )
                     else -> Triple(
                         RuntimeInitState.READY,
                         RuntimeHealthState.OPERATIONAL,
-                        "All 7 runtime checks operational (yt-dlp ${detectedYtdlpVer ?: "ready"}, FFmpeg ${detectedFfmpegVer ?: "ready"}).",
+                        "All required runtime and media capability checks passed (yt-dlp ${detectedYtdlpVer ?: "ready"}, FFmpeg ${detectedFfmpegVer ?: "ready"}).",
                     )
                 }
 
@@ -568,7 +629,10 @@ class ExtractionRuntimeManager @Inject constructor(
                             "qWait=${m.queueWaitMs}ms spawn=${m.processSpawnMsCheck()} exec=${m.executionDurationMs}ms " +
                             "exit=${m.exitCode} out=${m.stdoutBytes}B err=${m.stderrBytes}B " +
                             "parser=${m.parserOutcome} raw=${m.rawCandidateCount} filtered=${m.filteredCandidateCount} " +
-                            "code=${m.outcomeCode ?: "OK"} ${m.cancelOrTimeoutSuffix()}"
+                            "stdoutComplete=${m.stdoutComplete} stderrComplete=${m.stderrComplete} " +
+                            "truncated=${m.stdoutTruncated}/${m.stderrTruncated} " +
+                            "code=${m.outcomeCode ?: "OK"} ${m.cancelOrTimeoutSuffix()} " +
+                            "stderr=${ManagedSubprocessRunner.sanitizeForLogs(m.boundedStderrTail)}"
                     )
                 }
             }
@@ -688,6 +752,13 @@ class ExtractionRuntimeManager @Inject constructor(
                 summary = "Python check cancelled (${out.cancellationOrigin})",
                 checkedAtMs = System.currentTimeMillis(),
             )
+            is SubprocessOutcome.OutputLimitExceeded, is SubprocessOutcome.OutputReadFailed -> DiagnosticCheckResult(
+                component = DiagnosticComponent.PYTHON_EXECUTION,
+                label = "Python Execution",
+                status = ComponentCheckStatus.FAILED,
+                summary = "Python Execution output was incomplete or exceeded its limit",
+                checkedAtMs = System.currentTimeMillis(),
+            )
             is SubprocessOutcome.SpawnFailed -> DiagnosticCheckResult(
                 component = DiagnosticComponent.PYTHON_EXECUTION,
                 label = "Python Execution",
@@ -748,6 +819,13 @@ class ExtractionRuntimeManager @Inject constructor(
                 label = "yt-dlp Execution",
                 status = ComponentCheckStatus.FAILED,
                 summary = "yt-dlp check cancelled (${out.cancellationOrigin})",
+                checkedAtMs = System.currentTimeMillis(),
+            )
+            is SubprocessOutcome.OutputLimitExceeded, is SubprocessOutcome.OutputReadFailed -> DiagnosticCheckResult(
+                component = DiagnosticComponent.YTDLP_EXECUTION,
+                label = "yt-dlp Execution",
+                status = ComponentCheckStatus.FAILED,
+                summary = "yt-dlp Execution output was incomplete or exceeded its limit",
                 checkedAtMs = System.currentTimeMillis(),
             )
             is SubprocessOutcome.SpawnFailed -> DiagnosticCheckResult(
@@ -827,8 +905,8 @@ class ExtractionRuntimeManager @Inject constructor(
                     DiagnosticCheckResult(
                         component = DiagnosticComponent.FFMPEG_PROCESSING,
                         label = "FFmpeg Processing",
-                        status = if (hasMp3 || hasAac) ComponentCheckStatus.PASSED else ComponentCheckStatus.DEGRADED,
-                        summary = "FFmpeg $detail",
+                        status = ComponentCheckStatus.DEGRADED,
+                        summary = "FFmpeg $detail; conversion and FFprobe verification not exercised",
                         durationMs = out.telemetry.executionDurationMs,
                         checkedAtMs = System.currentTimeMillis(),
                         detail = ver,
@@ -854,7 +932,7 @@ class ExtractionRuntimeManager @Inject constructor(
         }
     }
 
-    private suspend fun checkMediaInfoRetrieval(
+    private suspend fun checkLiveCandidateDiscovery(
         corrId: String,
         paths: VerifiedRuntimePaths,
         runner: SubprocessExecutor,
@@ -876,15 +954,21 @@ class ExtractionRuntimeManager @Inject constructor(
             operationType = ExtractionOperationType.HEALTH_CHECK,
             command = cmd,
             environment = paths.ytdlpEnvironment,
-            budget = SubprocessTimeoutBudget(5_000L, 14_000L, 15_000L, 26_000L),
+            budget = SubprocessTimeoutBudget(
+                queueWaitTimeoutMs = 5_000L,
+                coldStartupGraceMs = 14_000L,
+                inactivityTimeoutMs = 15_000L,
+                overallDeadlineMs = 26_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY,
+            ),
         )
         return when (val out = runner.run(spec)) {
             is SubprocessOutcome.Completed -> {
                 val parsed = YtDlpOutputParser.parseStructuredOutput(out.stdout, "YouTube")
                 if (out.exitCode == 0 && parsed is YtDlpParseOutcome.Parsed && parsed.tracks.isNotEmpty()) {
                     DiagnosticCheckResult(
-                        component = DiagnosticComponent.MEDIA_INFO_RETRIEVAL,
-                        label = "Media Info Retrieval",
+                        component = DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY,
+                        label = "Live Candidate Discovery",
                         status = ComponentCheckStatus.PASSED,
                         summary = "Live search probe retrieved ${parsed.tracks.size} candidate(s) in ${out.telemetry.executionDurationMs}ms",
                         durationMs = out.telemetry.executionDurationMs,
@@ -893,8 +977,8 @@ class ExtractionRuntimeManager @Inject constructor(
                 } else {
                     val (_, msg) = YtDlpOutputParser.classifyYtDlpError(out.stderr, out.exitCode)
                     DiagnosticCheckResult(
-                        component = DiagnosticComponent.MEDIA_INFO_RETRIEVAL,
-                        label = "Media Info Retrieval",
+                        component = DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY,
+                        label = "Live Candidate Discovery",
                         status = ComponentCheckStatus.DEGRADED,
                         summary = "Live search probe returned no verified candidates: $msg",
                         durationMs = out.telemetry.executionDurationMs,
@@ -903,16 +987,16 @@ class ExtractionRuntimeManager @Inject constructor(
                 }
             }
             is SubprocessOutcome.TimedOut -> DiagnosticCheckResult(
-                component = DiagnosticComponent.MEDIA_INFO_RETRIEVAL,
-                label = "Media Info Retrieval",
+                component = DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY,
+                label = "Live Candidate Discovery",
                 status = ComponentCheckStatus.DEGRADED,
                 summary = "Live search probe timed out (${out.timeoutOrigin})",
                 durationMs = out.telemetry.executionDurationMs,
                 checkedAtMs = System.currentTimeMillis(),
             )
             else -> DiagnosticCheckResult(
-                component = DiagnosticComponent.MEDIA_INFO_RETRIEVAL,
-                label = "Media Info Retrieval",
+                component = DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY,
+                label = "Live Candidate Discovery",
                 status = ComponentCheckStatus.DEGRADED,
                 summary = "Live search probe did not complete cleanly",
                 checkedAtMs = System.currentTimeMillis(),
@@ -922,48 +1006,30 @@ class ExtractionRuntimeManager @Inject constructor(
 
     private fun checkAuthorizedAcquisitionCapability(
         paths: VerifiedRuntimePaths,
-        mediaInfoCheck: DiagnosticCheckResult,
+        candidateDiscoveryCheck: DiagnosticCheckResult,
     ): DiagnosticCheckResult {
         val stagingProbeDir = File(context.cacheDir, "fsx_download_staging").apply { if (!exists()) mkdirs() }
         val writable = stagingProbeDir.exists() && stagingProbeDir.canWrite()
         val certReady = paths.sslCertFile.exists() && paths.sslCertFile.length() > 1024L
-        return when {
-            !writable -> DiagnosticCheckResult(
-                component = DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION,
-                label = "Authorized Audio Acquisition",
-                status = ComponentCheckStatus.FAILED,
-                summary = "Staging directory is not writable",
-                checkedAtMs = System.currentTimeMillis(),
-            )
-            !certReady -> DiagnosticCheckResult(
-                component = DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION,
-                label = "Authorized Audio Acquisition",
-                status = ComponentCheckStatus.FAILED,
-                summary = "TLS CA bundle missing or corrupted",
-                checkedAtMs = System.currentTimeMillis(),
-            )
-            mediaInfoCheck.status == ComponentCheckStatus.PASSED -> DiagnosticCheckResult(
-                component = DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION,
-                label = "Authorized Audio Acquisition",
-                status = ComponentCheckStatus.PASSED,
-                summary = "TLS CA bundle, staging storage, and extractor pipeline verified",
-                checkedAtMs = System.currentTimeMillis(),
-            )
-            mediaInfoCheck.status == ComponentCheckStatus.NOT_CHECKED -> DiagnosticCheckResult(
-                component = DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION,
-                label = "Authorized Audio Acquisition",
-                status = ComponentCheckStatus.NOT_CHECKED,
-                summary = "Staging & TLS ready; run live probe to verify end-to-end acquisition",
-                checkedAtMs = System.currentTimeMillis(),
-            )
-            else -> DiagnosticCheckResult(
-                component = DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION,
-                label = "Authorized Audio Acquisition",
-                status = ComponentCheckStatus.DEGRADED,
-                summary = "Direct HTTPS & Archive.org ready; yt-dlp network probe degraded",
-                checkedAtMs = System.currentTimeMillis(),
-            )
+        val status = when {
+            !writable || !certReady -> ComponentCheckStatus.FAILED
+            candidateDiscoveryCheck.status == ComponentCheckStatus.FAILED ||
+                candidateDiscoveryCheck.status == ComponentCheckStatus.DEGRADED -> ComponentCheckStatus.DEGRADED
+            else -> ComponentCheckStatus.NOT_CHECKED
         }
+        val summary = when {
+            !writable -> "Staging directory is not writable"
+            !certReady -> "TLS CA bundle missing or corrupted"
+            status == ComponentCheckStatus.DEGRADED -> "Network media inspection is degraded; full acquisition was not attempted"
+            else -> "Staging and TLS prerequisites ready; a full-length permitted acquisition has not been tested"
+        }
+        return DiagnosticCheckResult(
+            component = DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION,
+            label = "Authorized Audio Acquisition",
+            status = status,
+            summary = summary,
+            checkedAtMs = System.currentTimeMillis(),
+        )
     }
 
     private fun checkMedia3PlaybackReadiness(): DiagnosticCheckResult {
@@ -972,20 +1038,37 @@ class ExtractionRuntimeManager @Inject constructor(
         return DiagnosticCheckResult(
             component = DiagnosticComponent.MEDIA3_PLAYBACK,
             label = "Media3 Playback & Cache",
-            status = if (writable) ComponentCheckStatus.PASSED else ComponentCheckStatus.DEGRADED,
-            summary = if (writable) "Media3 ExoPlayer & SimpleCache directory ready" else "Media3 cache directory unavailable",
+            status = if (writable) ComponentCheckStatus.NOT_CHECKED else ComponentCheckStatus.FAILED,
+            summary = if (writable) "Cache writable; audible Media3 decode/playback has not been verified" else "Media3 cache directory unavailable",
             checkedAtMs = System.currentTimeMillis(),
         )
     }
 
+    private fun untestedCapability(
+        component: DiagnosticComponent,
+        label: String,
+        summary: String,
+        status: ComponentCheckStatus = ComponentCheckStatus.NOT_CHECKED,
+    ) = DiagnosticCheckResult(
+        component = component,
+        label = label,
+        status = status,
+        summary = summary,
+        checkedAtMs = System.currentTimeMillis(),
+    )
+
     private fun defaultUncheckedComponents(): List<DiagnosticCheckResult> = listOf(
         DiagnosticComponent.PYTHON_EXECUTION to "Python Execution",
         DiagnosticComponent.YTDLP_EXECUTION to "yt-dlp Execution",
-        DiagnosticComponent.MEDIA_INFO_RETRIEVAL to "Media Info Retrieval",
+        DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY to "Live Candidate Discovery",
+        DiagnosticComponent.DETAILED_MEDIA_INSPECTION to "Detailed Media Inspection",
         DiagnosticComponent.STRUCTURED_OUTPUT_PARSING to "Structured Output Parsing",
         DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION to "Authorized Audio Acquisition",
         DiagnosticComponent.FFMPEG_PROCESSING to "FFmpeg Processing",
+        DiagnosticComponent.FFPROBE_VERIFICATION to "FFprobe Verification",
+        DiagnosticComponent.METADATA_INJECTION to "Embedded Metadata & Artwork",
         DiagnosticComponent.MEDIA3_PLAYBACK to "Media3 Playback & Cache",
+        DiagnosticComponent.OFFLINE_LIBRARY_PUBLICATION to "Offline Library Publication",
     ).map { (comp, label) ->
         DiagnosticCheckResult(
             component = comp,
@@ -1009,10 +1092,16 @@ class ExtractionRuntimeManager @Inject constructor(
             summary = if (paths.ytdlpBin.exists()) "Zipapp unpacked; execution not yet verified" else "Missing yt-dlp",
         ),
         DiagnosticCheckResult(
-            component = DiagnosticComponent.MEDIA_INFO_RETRIEVAL,
-            label = "Media Info Retrieval",
+            component = DiagnosticComponent.LIVE_CANDIDATE_DISCOVERY,
+            label = "Live Candidate Discovery",
             status = ComponentCheckStatus.NOT_CHECKED,
             summary = "Tap Run Diagnostics to probe live retrieval",
+        ),
+        DiagnosticCheckResult(
+            component = DiagnosticComponent.DETAILED_MEDIA_INSPECTION,
+            label = "Detailed Media Inspection",
+            status = ComponentCheckStatus.NOT_CHECKED,
+            summary = "No known-permitted recording inspection fixture has been selected",
         ),
         DiagnosticCheckResult(
             component = DiagnosticComponent.STRUCTURED_OUTPUT_PARSING,
@@ -1033,10 +1122,28 @@ class ExtractionRuntimeManager @Inject constructor(
             summary = if (paths.ffmpegBin != null) "FFmpeg unpacked; encoding capability not yet verified" else "FFmpeg missing; Jump3r LAME fallback active",
         ),
         DiagnosticCheckResult(
+            component = DiagnosticComponent.FFPROBE_VERIFICATION,
+            label = "FFprobe Verification",
+            status = ComponentCheckStatus.NOT_CHECKED,
+            summary = if (paths.ffprobeBin != null) "Binary unpacked; actual media inspection not run" else "FFprobe unavailable",
+        ),
+        DiagnosticCheckResult(
+            component = DiagnosticComponent.METADATA_INJECTION,
+            label = "Embedded Metadata & Artwork",
+            status = ComponentCheckStatus.NOT_CHECKED,
+            summary = "No media file available for metadata round-trip verification",
+        ),
+        DiagnosticCheckResult(
             component = DiagnosticComponent.MEDIA3_PLAYBACK,
             label = "Media3 Playback & Cache",
             status = ComponentCheckStatus.NOT_CHECKED,
             summary = "Playback readiness check pending",
+        ),
+        DiagnosticCheckResult(
+            component = DiagnosticComponent.OFFLINE_LIBRARY_PUBLICATION,
+            label = "Offline Library Publication",
+            status = ComponentCheckStatus.NOT_CHECKED,
+            summary = "No output is available for publication verification",
         ),
     )
 

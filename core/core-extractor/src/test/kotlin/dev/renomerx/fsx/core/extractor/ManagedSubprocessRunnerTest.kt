@@ -10,7 +10,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -244,6 +246,136 @@ class ManagedSubprocessRunnerTest {
     }
 
     @Test
+    fun `quiet metadata subprocess may exceed inactivity threshold but remains bounded by overall deadline`() = runBlocking {
+        val runner = ManagedSubprocessRunner(Dispatchers.IO) {
+            FakeProcess(waitMillis = 260L, exitCodeValue = 0)
+        }
+        val out = runner.run(
+            SubprocessSpec(
+                correlationId = "quiet-inspection",
+                operationType = ExtractionOperationType.INSPECT_URL,
+                command = listOf("yt-dlp", "--dump-single-json"),
+                budget = SubprocessTimeoutBudget(
+                    queueWaitTimeoutMs = 500L,
+                    coldStartupGraceMs = 40L,
+                    inactivityTimeoutMs = 70L,
+                    overallDeadlineMs = 1_000L,
+                    inactivityPolicy = SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY,
+                ),
+            ),
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.Completed::class.java)
+        assertThat(out.telemetry.executionDurationMs).isAtLeast(200L)
+        assertThat(runner.activeProcessCount()).isEqualTo(0)
+    }
+
+    @Test
+    fun `stdout beyond the bounded parse limit is a typed outcome rather than partial success`() = runBlocking {
+        val runner = ManagedSubprocessRunner(Dispatchers.IO) {
+            FakeProcess(stdoutText = "1234567890", waitMillis = 10L)
+        }
+        val out = runner.run(
+            SubprocessSpec(
+                correlationId = "output-limit",
+                operationType = ExtractionOperationType.SEARCH,
+                command = listOf("fixture"),
+                maxStdoutBytes = 5,
+                budget = SubprocessTimeoutBudget(500L, 500L, 500L, 1_000L),
+            ),
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.OutputLimitExceeded::class.java)
+        assertThat(out.telemetry.stdoutTruncated).isTrue()
+        assertThat(out.telemetry.stdoutComplete).isTrue()
+    }
+
+    @Test
+    fun `waits for slow stdout drain after process exit before returning complete output`() = runBlocking {
+        val payload = "{\"title\":\"slow-drain\"}"
+        val process = object : Process() {
+            private val done = CountDownLatch(1)
+            private val bytes = payload.toByteArray(Charsets.UTF_8)
+            private var offset = 0
+            private val stdout = object : InputStream() {
+                override fun read(): Int {
+                    val one = ByteArray(1)
+                    val count = read(one, 0, 1)
+                    return if (count < 0) -1 else one[0].toInt() and 0xff
+                }
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    Thread.sleep(8L)
+                    if (offset >= bytes.size) return -1
+                    val count = minOf(2, len, bytes.size - offset)
+                    System.arraycopy(bytes, offset, b, off, count)
+                    offset += count
+                    return count
+                }
+            }
+            init { Thread { Thread.sleep(10L); done.countDown() }.apply { isDaemon = true }.start() }
+            override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+            override fun getInputStream(): InputStream = stdout
+            override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+            override fun waitFor(): Int { done.await(); return 0 }
+            override fun exitValue(): Int = if (done.count == 0L) 0 else throw IllegalThreadStateException()
+            override fun destroy() { done.countDown() }
+            override fun isAlive(): Boolean = done.count > 0L
+        }
+        val runner = ManagedSubprocessRunner(Dispatchers.IO) { process }
+        val out = runner.run(
+            SubprocessSpec(
+                "slow-drain", ExtractionOperationType.INSPECT_URL, listOf("fixture"),
+                budget = SubprocessTimeoutBudget(500L, 1_000L, 1_000L, 2_000L,
+                    SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY),
+            ),
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.Completed::class.java)
+        out as SubprocessOutcome.Completed
+        assertThat(out.stdout).isEqualTo(payload)
+        assertThat(out.telemetry.stdoutComplete).isTrue()
+        assertThat(out.telemetry.executionDurationMs).isAtLeast(30L)
+    }
+
+    @Test
+    fun `watchdog does not report timeout after a process has already exited`() = runBlocking {
+        val runner = ManagedSubprocessRunner(Dispatchers.IO) { FakeProcess(waitMillis = 60L) }
+        val out = runner.run(
+            SubprocessSpec(
+                "exit-race", ExtractionOperationType.INSPECT_URL, listOf("fixture"),
+                budget = SubprocessTimeoutBudget(500L, 20L, 30L, 1_000L,
+                    SubprocessInactivityPolicy.OUTPUT_ACTIVITY),
+            ),
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.Completed::class.java)
+    }
+
+    @Test
+    fun `cancelling one operation key does not terminate an independent operation`() = runBlocking {
+        val started = CountDownLatch(2)
+        val handles = Collections.synchronizedMap(mutableMapOf<String, FakeProcess>())
+        val runner = ManagedSubprocessRunner(Dispatchers.IO) { spec ->
+            FakeProcess(waitMillis = 350L).also {
+                handles[spec.operationKey!!] = it
+                started.countDown()
+            }
+        }
+        val playback = async {
+            runner.run(SubprocessSpec("play", ExtractionOperationType.RESOLVE_STREAM, listOf("fixture"), operationKey = "play"))
+        }
+        val download = async {
+            runner.run(SubprocessSpec("download", ExtractionOperationType.DOWNLOAD, listOf("fixture"), operationKey = "download"))
+        }
+        assertThat(started.await(2, TimeUnit.SECONDS)).isTrue()
+        withTimeout(2_000L) {
+            while (runner.activeProcessCount() < 2) delay(5L)
+        }
+        assertThat(runner.cancelByOperationKey("play", "test_cancel")).isTrue()
+        val playOut = playback.await()
+        assertThat(playOut).isInstanceOf(SubprocessOutcome.Cancelled::class.java)
+        assertThat(handles["download"]!!.destroyCount()).isEqualTo(0)
+        assertThat(download.await()).isInstanceOf(SubprocessOutcome.Completed::class.java)
+        assertThat(runner.activeProcessCount()).isEqualTo(0)
+    }
+
+    @Test
     fun `sanitizeForLogs redacts signed query tokens without corrupting host info`() {
         val raw = "Failed fetching https://cdn.example.com/audio.m4a?expire=12345&token=secret99&sig=abc123"
         val clean = ManagedSubprocessRunner.sanitizeForLogs(raw)
@@ -251,5 +383,9 @@ class ManagedSubprocessRunnerTest {
         assertThat(clean).doesNotContain("secret99")
         assertThat(clean).doesNotContain("abc123")
         assertThat(clean).contains("?***")
+        val secrets = ManagedSubprocessRunner.sanitizeForLogs("Authorization: Bearer private-token /data/user/0/dev.app/private")
+        assertThat(secrets).doesNotContain("private-token")
+        assertThat(secrets).doesNotContain("/data/user/0")
+        assertThat(secrets).contains("<private-path>")
     }
 }
