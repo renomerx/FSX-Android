@@ -314,10 +314,10 @@ class ManagedSubprocessRunner(
 
                 watchdogFuture = watchdogExecutor.scheduleWithFixedDelay(
                     {
-                        if (handle.processCompleted.get() || handle.terminated.get()) return@scheduleAtFixedRate
+                        if (handle.processCompleted.get() || handle.terminated.get()) return@scheduleWithFixedDelay
                         if (!isProcessAlive(process)) {
                             handle.processCompleted.compareAndSet(false, true)
-                            return@scheduleAtFixedRate
+                            return@scheduleWithFixedDelay
                         }
                         val now = System.nanoTime()
                         if (spec.budget.inactivityPolicy == SubprocessInactivityPolicy.FILE_GROWTH) {
