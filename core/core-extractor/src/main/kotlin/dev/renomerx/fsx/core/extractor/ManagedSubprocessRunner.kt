@@ -198,6 +198,7 @@ class ManagedSubprocessRunner(
     )
 
     private val sequence = AtomicLong(0L)
+    private val registryLock = Any()
     private val activeHandles = ConcurrentHashMap<String, ManagedHandle>()
     private val keyToProcessIds = ConcurrentHashMap<String, MutableSet<String>>()
 
@@ -474,38 +475,32 @@ class ManagedSubprocessRunner(
     }
 
     override fun cancelByOperationKey(operationKey: String, reason: String): Boolean {
-        val ids = keyToProcessIds[operationKey]?.toList().orEmpty()
-        var any = false
-        for (pid in ids) {
-            activeHandles[pid]?.let { handle ->
-                terminateHandleIdempotently(handle, reason, isTimeout = false)
-                any = true
-            }
+        val handles = synchronized(registryLock) {
+            keyToProcessIds[operationKey]?.mapNotNull(activeHandles::get).orEmpty()
         }
-        return any
+        handles.forEach { terminateHandleIdempotently(it, reason, isTimeout = false) }
+        return handles.isNotEmpty()
     }
 
     override fun cancelAllByOperationType(type: ExtractionOperationType, reason: String): Int {
-        var count = 0
-        for (handle in activeHandles.values) {
-            if (handle.operationType == type) {
-                terminateHandleIdempotently(handle, reason, isTimeout = false)
-                count++
-            }
+        val handles = synchronized(registryLock) {
+            activeHandles.values.filter { it.operationType == type }
         }
-        return count
+        handles.forEach { terminateHandleIdempotently(it, reason, isTimeout = false) }
+        return handles.size
     }
 
-    override fun activeProcessCount(): Int = activeHandles.size
+    override fun activeProcessCount(): Int = synchronized(registryLock) { activeHandles.size }
 
-    private fun registerHandle(handle: ManagedHandle) {
+    private fun registerHandle(handle: ManagedHandle): Unit = synchronized(registryLock) {
+        // Publish the handle and its cancellation-key index as one visible registry update.
         activeHandles[handle.processId] = handle
         handle.operationKey?.let { key ->
             keyToProcessIds.computeIfAbsent(key) { ConcurrentHashMap.newKeySet() }.add(handle.processId)
         }
     }
 
-    private fun unregisterHandle(handle: ManagedHandle) {
+    private fun unregisterHandle(handle: ManagedHandle): Unit = synchronized(registryLock) {
         activeHandles.remove(handle.processId)
         handle.operationKey?.let { key ->
             keyToProcessIds[key]?.let { set ->
