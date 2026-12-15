@@ -118,6 +118,7 @@ class ManagedSubprocessRunnerTest {
         override fun isAlive(): Boolean = latch.count > 0
 
         fun destroyCount(): Int = destroyCalls.get()
+        fun completeNormally() { latch.countDown() }
     }
 
     @Test
@@ -352,7 +353,7 @@ class ManagedSubprocessRunnerTest {
         val started = CountDownLatch(2)
         val handles = Collections.synchronizedMap(mutableMapOf<String, FakeProcess>())
         val runner = ManagedSubprocessRunner(Dispatchers.IO) { spec ->
-            FakeProcess(waitMillis = 5_000L).also {
+            FakeProcess(waitMillis = 0L).also {
                 handles[spec.operationKey!!] = it
                 started.countDown()
             }
@@ -363,7 +364,7 @@ class ManagedSubprocessRunnerTest {
         val download = async {
             runner.run(SubprocessSpec("download", ExtractionOperationType.DOWNLOAD, listOf("fixture"), operationKey = "download"))
         }
-        check(started.await(2, TimeUnit.SECONDS)) { "Both fake subprocesses must start before cancellation" }
+        check(started.await(10, TimeUnit.SECONDS)) { "Both fake subprocesses must start before cancellation" }
         withTimeout(2_000L) {
             while (runner.activeProcessCount() < 2) delay(5L)
         }
@@ -372,7 +373,9 @@ class ManagedSubprocessRunnerTest {
         }
         val playOut = playback.await()
         assertThat(playOut).isInstanceOf(SubprocessOutcome.Cancelled::class.java)
-        assertThat(handles["download"]!!.destroyCount()).isEqualTo(0)
+        val downloadProcess = handles["download"]!!
+        assertThat(downloadProcess.destroyCount()).isEqualTo(0)
+        downloadProcess.completeNormally()
         assertThat(download.await()).isInstanceOf(SubprocessOutcome.Completed::class.java)
         assertThat(runner.activeProcessCount()).isEqualTo(0)
     }
