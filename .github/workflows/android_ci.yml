@@ -80,7 +80,11 @@ jobs:
           exit "$test_status"
 
       - name: Assemble debug APK
+        id: assemble_debug_apk
         run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Assemble release APK
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Upload unit test reports
         if: always()
@@ -92,7 +96,7 @@ jobs:
           retention-days: 14
 
       - name: Upload debug APK
-        if: success()
+        if: steps.assemble_debug_apk.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: fsx-debug-apk
