@@ -123,5 +123,72 @@ class YtDlpOutputParserTest {
             .isEqualTo(ErrorCode.RATE_LIMITED)
         assertThat(YtDlpOutputParser.classifyYtDlpError("ERROR: Video unavailable").first)
             .isEqualTo(ErrorCode.FILE_NOT_FOUND)
+        assertThat(YtDlpOutputParser.classifyYtDlpError("ERROR: DRM protected content cannot be downloaded").first)
+            .isEqualTo(ErrorCode.UNSUPPORTED_TRACK)
+        assertThat(YtDlpOutputParser.classifyYtDlpError("ERROR: HTTP Error 403: Forbidden").first)
+            .isEqualTo(ErrorCode.UNAUTHORIZED)
+        assertThat(YtDlpOutputParser.classifyYtDlpError("Socket timed out after 15 seconds").first)
+            .isEqualTo(ErrorCode.TIMEOUT)
+    }
+
+    @Test
+    fun `distinguishes empty output malformed output empty search null entries and ndjson`() {
+        assertThat(YtDlpOutputParser.parseStructuredOutput("   "))
+            .isInstanceOf(YtDlpParseOutcome.EmptyOutput::class.java)
+        assertThat(YtDlpOutputParser.parseStructuredOutput("{not valid json"))
+            .isInstanceOf(YtDlpParseOutcome.MalformedOutput::class.java)
+        assertThat(YtDlpOutputParser.parseStructuredOutput("""{"entries":[null, null]}"""))
+            .isInstanceOf(YtDlpParseOutcome.EmptySearch::class.java)
+
+        val ndjson = """
+            {"id":"id1","title":"Ruposh","uploader":"Geo Entertainment","duration":245,"webpage_url":"https://www.youtube.com/watch?v=abcdefghijk","extractor_key":"Youtube"}
+            null
+            {"id":"id2","title":"Kalyani","track":"Kalyani","artist":"Classical Ensemble","webpage_url":"https://www.youtube.com/watch?v=lmnopqrstuv","extractor_key":"Youtube","formats":[{"format_id":"140","ext":"m4a","acodec":"mp4a.40.2","vcodec":"none","abr":128,"url":"https://cdn.example.com/kalyani.m4a"}]}
+        """.trimIndent()
+        val outcome = YtDlpOutputParser.parseStructuredOutput(ndjson)
+        assertThat(outcome).isInstanceOf(YtDlpParseOutcome.Parsed::class.java)
+        val parsed = outcome as YtDlpParseOutcome.Parsed
+        assertThat(parsed.tracks).hasSize(2)
+        // First candidate has webpage_url only -> UNINSPECTED_CANDIDATE, not fabricated DOWNLOAD_READY!
+        val flatCandidate = parsed.tracks[0]
+        assertThat(flatCandidate.resolutionState).isEqualTo(TrackResolutionState.UNINSPECTED_CANDIDATE)
+        assertThat(flatCandidate.canDownload).isFalse()
+        assertThat(flatCandidate.uploaderName).isEqualTo("Geo Entertainment")
+        assertThat(flatCandidate.metadataSource).isEqualTo("uploader_channel")
+        // Second candidate has verified format URL -> DOWNLOAD_READY
+        val inspectedCandidate = parsed.tracks[1]
+        assertThat(inspectedCandidate.resolutionState).isEqualTo(TrackResolutionState.DOWNLOAD_READY)
+        assertThat(inspectedCandidate.canDownload).isTrue()
+        assertThat(inspectedCandidate.metadataSource).isEqualTo("verified_artist")
+    }
+
+    @Test
+    fun `preserves sanitized authorized http headers from selected stream format`() {
+        val json = """
+            {
+              "id": "hdrTest1",
+              "title": "Public Audio",
+              "artist": "Open Artist",
+              "webpage_url": "https://example.org/watch?v=1",
+              "http_headers": {
+                "User-Agent": "FSX-Test/1.0",
+                "Referer": "https://example.org/"
+              },
+              "formats": [
+                {
+                  "format_id": "251",
+                  "ext": "webm",
+                  "acodec": "opus",
+                  "vcodec": "none",
+                  "abr": 160,
+                  "url": "https://cdn.example.org/audio.webm"
+                }
+              ]
+            }
+        """.trimIndent()
+        val stream = YtDlpOutputParser.selectBestStreamFromJson(json, "canon-1")
+        assertThat(stream).isNotNull()
+        assertThat(stream!!.httpHeaders["User-Agent"]).isEqualTo("FSX-Test/1.0")
+        assertThat(stream.httpHeaders["Referer"]).isEqualTo("https://example.org/")
     }
 }

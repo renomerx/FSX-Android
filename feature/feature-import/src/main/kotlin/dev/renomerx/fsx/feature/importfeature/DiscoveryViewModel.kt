@@ -25,6 +25,7 @@ import dev.renomerx.fsx.core.provider.RemoteTrack
 import dev.renomerx.fsx.core.provider.SpotifyLinkParser
 import dev.renomerx.fsx.core.provider.TrackMatchResult
 import dev.renomerx.fsx.core.provider.TrackMatcher
+import dev.renomerx.fsx.core.provider.TrackResolutionState
 import dev.renomerx.fsx.core.scanner.download.DownloadRepository
 import dev.renomerx.fsx.core.scanner.download.DownloadRequest
 import dev.renomerx.fsx.core.scanner.repository.PlaylistRepository
@@ -62,6 +63,19 @@ data class ProgrammaticTextEvent(
     val token: Long,
 )
 
+enum class ExtractionStage(val label: String) {
+    IDLE(""),
+    IDENTIFYING_RECORDING("Identifying Recording…"),
+    SEARCHING_SOURCES("Searching Supported Sources…"),
+    VERIFYING_MATCH("Verifying Match…"),
+    RESOLVING_MEDIA("Resolving Media…"),
+    READY_TO_PLAY("Ready to Play"),
+    DOWNLOADING("Downloading…"),
+    PROCESSING_AUDIO("Processing Audio…"),
+    SAVING("Saving…"),
+    FAILED("Extraction Failed"),
+}
+
 data class TrackDetailsState(
     val track: RemoteTrack,
     val selectedFormat: AudioFormatOption? = track.availableFormats.firstOrNull(),
@@ -69,6 +83,8 @@ data class TrackDetailsState(
     val existingQueueJob: DownloadJob? = null,
     val alternativeCandidates: List<TrackMatchResult> = emptyList(),
     val isLoadingAlternatives: Boolean = false,
+    val isInspectingCandidate: Boolean = false,
+    val inspectionError: String? = null,
     val availabilityExplanation: String? = null,
 )
 
@@ -78,6 +94,7 @@ data class DiscoveryUiState(
     val remoteResults   : List<RemoteTrack>             = emptyList(),
     val uncertainResults: List<TrackMatchResult>        = emptyList(),
     val isSearching     : Boolean                       = false,
+    val extractionStage : ExtractionStage               = ExtractionStage.IDLE,
     val activeProvider  : ProviderType?                 = null,
     val acquisitionMode : AcquisitionMode               = AcquisitionMode.FSX_SMART_DOWNLOAD,
     val error           : String?                       = null,
@@ -146,9 +163,13 @@ class DiscoveryViewModel internal constructor(
 
     @Volatile private var cachedLocalSongs: List<Song> = emptyList()
     @Volatile private var inFlightSearchKey: String? = null
+    @Volatile private var suppressDebouncedKey: String? = null
     private val searchGeneration = AtomicLong(0L)
     private val programTextCounter = AtomicLong(0L)
     private var explicitSearchJob: Job? = null
+    private var detailResolutionJob: Job? = null
+    private var playResolutionJob: Job? = null
+    private var lastSubmittedSpec: RemoteSearchSpec? = null
 
     private data class RemoteSearchSpec(
         val raw: String,
@@ -277,9 +298,18 @@ class DiscoveryViewModel internal constructor(
                             return@flow
                         }
 
+                        val key = "${spec.normalizedKey}|${spec.provider}|${spec.mode}"
+                        if (spec.explicitSeq == 0L && suppressDebouncedKey == key) {
+                            return@flow
+                        }
+
                         // Wait debounce unless triggered explicitly
                         if (spec.explicitSeq == 0L) {
                             delay(spec.debounceMs)
+                        }
+
+                        if (spec.explicitSeq == 0L && suppressDebouncedKey == key) {
+                            return@flow
                         }
 
                         val nonWsChars = spec.normalizedKey.count { !it.isWhitespace() }
@@ -302,6 +332,7 @@ class DiscoveryViewModel internal constructor(
      * leading/trailing/consecutive spaces, punctuation, and Unicode script verbatim.
      */
     fun onRawQueryChange(rawText: String) {
+        suppressDebouncedKey = null
         _rawQuery.value = rawText
         if (_uiState.value.error != null) {
             _uiState.update { it.copy(error = null) }
@@ -309,6 +340,7 @@ class DiscoveryViewModel internal constructor(
     }
 
     fun selectProviderFilter(provider: ProviderType?) {
+        suppressDebouncedKey = null
         _selectedProvider.value = provider
         _uiState.update { it.copy(activeProvider = provider) }
         val current = _rawQuery.value
@@ -318,9 +350,20 @@ class DiscoveryViewModel internal constructor(
     }
 
     fun submitExplicitSearch(rawText: String = _rawQuery.value, provider: ProviderType? = _selectedProvider.value) {
+        val trimmed = rawText.trim()
+        val mode = _uiState.value.acquisitionMode
+        val normalized = if (trimmed.isNotEmpty()) {
+            if (SpotifyLinkParser.parse(trimmed) != null || trimmed.startsWith("https://", true)) {
+                trimmed
+            } else {
+                TrackMatcher.foldForComparison(trimmed.normalizeForSearch())
+            }
+        } else ""
+        if (trimmed.isNotEmpty()) {
+            suppressDebouncedKey = "$normalized|$provider|$mode"
+        }
         _rawQuery.value = rawText
         _selectedProvider.value = provider
-        val trimmed = rawText.trim()
         if (trimmed.isBlank()) {
             _uiState.update {
                 it.copy(
@@ -332,13 +375,7 @@ class DiscoveryViewModel internal constructor(
         }
         explicitSearchJob?.cancel()
         val myGen = searchGeneration.incrementAndGet()
-        val mode = _uiState.value.acquisitionMode
         explicitSearchJob = viewModelScope.launch {
-            val normalized = if (SpotifyLinkParser.parse(trimmed) != null || trimmed.startsWith("https://", true)) {
-                trimmed
-            } else {
-                TrackMatcher.foldForComparison(trimmed.normalizeForSearch())
-            }
             executeRemoteDiscovery(
                 RemoteSearchSpec(
                     raw = rawText,
@@ -396,15 +433,18 @@ class DiscoveryViewModel internal constructor(
         if (forcedGeneration == null && inFlightSearchKey == lookupKey) {
             return
         }
+        lastSubmittedSpec = spec
         inFlightSearchKey = lookupKey
         val myGen = forcedGeneration ?: searchGeneration.incrementAndGet()
         val trimmedForQuery = spec.raw.trim()
+        val initialStage = if (spec.isDirectLink) ExtractionStage.IDENTIFYING_RECORDING else ExtractionStage.SEARCHING_SOURCES
 
         _uiState.update {
             it.copy(
                 displayedQuery = trimmedForQuery,
                 activeProvider = spec.provider,
                 isSearching = true,
+                extractionStage = initialStage,
                 error = null,
                 statusNotice = null,
                 hasSearched = true,
@@ -419,24 +459,51 @@ class DiscoveryViewModel internal constructor(
                 AcquisitionMode.ARCHIVE_ORG_ONLY -> FsxEngineMode.ARCHIVE_ORG_ONLY
                 AcquisitionMode.DIRECT_URL_ONLY -> FsxEngineMode.DIRECT_URL_ONLY
             }
+            val nonWsChars = spec.normalizedKey.count { !it.isWhitespace() }
+            val shouldRunExtractor = spec.explicitSeq > 0L ||
+                spec.isDirectLink ||
+                spec.provider == ProviderType.EXTRACTOR ||
+                nonWsChars >= 3
 
-            val results = withContext(ioDispatcher) {
-                precisionEngine.discover(trimmedForQuery, mode = engineMode, providerFilter = filter)
+            if (!spec.isDirectLink && spec.explicitSeq == 0L && shouldRunExtractor) {
+                delay(300L)
+                if (myGen != searchGeneration.get()) return
+            }
+
+            var latestResults = dev.renomerx.fsx.core.provider.CompositeSearchResults()
+            withContext(ioDispatcher) {
+                precisionEngine.discoverIncremental(
+                    rawQuery = trimmedForQuery,
+                    mode = engineMode,
+                    providerFilter = filter,
+                    includeExtractor = shouldRunExtractor,
+                ).collect { snapshot ->
+                    if (myGen != searchGeneration.get()) return@collect
+                    latestResults = snapshot
+                    _uiState.update {
+                        it.copy(
+                            displayedQuery = trimmedForQuery,
+                            remoteResults = snapshot.tracks,
+                            uncertainResults = snapshot.uncertainTracks,
+                            extractionStage = if (snapshot.tracks.isEmpty()) ExtractionStage.SEARCHING_SOURCES else ExtractionStage.VERIFYING_MATCH,
+                        )
+                    }
+                }
             }
             if (myGen != searchGeneration.get()) return
 
-            val errBanner = results.queryError?.userMessage()
-            val nonCatalogErrors = results.providerErrors.filterKeys { it != ProviderType.ITUNES_CATALOG }
+            val errBanner = latestResults.queryError?.userMessage()
+            val nonCatalogErrors = latestResults.providerErrors.filterKeys { it != ProviderType.ITUNES_CATALOG }
             val notice = when {
-                results.resolvedLink?.message != null -> results.resolvedLink!!.message
-                errBanner != null && results.tracks.isNotEmpty() -> errBanner
-                nonCatalogErrors.isNotEmpty() && results.tracks.isEmpty() ->
+                latestResults.resolvedLink?.message != null -> latestResults.resolvedLink!!.message
+                errBanner != null && latestResults.tracks.isNotEmpty() -> errBanner
+                nonCatalogErrors.isNotEmpty() && latestResults.tracks.isEmpty() ->
                     nonCatalogErrors.values.firstOrNull()?.userMessage()
                 nonCatalogErrors.isNotEmpty() ->
                     "Notice: " + nonCatalogErrors.entries.joinToString("; ") { (p, e) ->
                         "${p.name}: ${e.userMessage()}"
                     }
-                results.tracks.isEmpty() && results.uncertainTracks.isEmpty() ->
+                latestResults.tracks.isEmpty() && latestResults.uncertainTracks.isEmpty() ->
                     "No matching tracks found for \"$trimmedForQuery\". Include artist name or check archive/direct URL options."
                 else -> null
             }
@@ -445,19 +512,21 @@ class DiscoveryViewModel internal constructor(
                 runCatching { precisionEngine.registry.statusSnapshot() }.getOrDefault(_uiState.value.providerStatuses)
             }
 
+            val finalHasError = latestResults.tracks.isEmpty() && latestResults.resolvedLink == null && errBanner != null
             _uiState.update {
                 it.copy(
                     displayedQuery = trimmedForQuery,
-                    remoteResults = results.tracks,
-                    uncertainResults = results.uncertainTracks,
+                    remoteResults = latestResults.tracks,
+                    uncertainResults = latestResults.uncertainTracks,
                     isSearching = false,
+                    extractionStage = if (finalHasError) ExtractionStage.FAILED else ExtractionStage.IDLE,
                     activeProvider = spec.provider,
-                    error = if (results.tracks.isEmpty() && results.resolvedLink == null) errBanner else null,
-                    statusNotice = if (results.tracks.isEmpty() && results.resolvedLink == null && errBanner != null) null else notice,
+                    error = if (finalHasError) errBanner else null,
+                    statusNotice = if (finalHasError) null else notice,
                     providerStatuses = statuses,
                 )
             }
-            Timber.d("Discovery[$myGen]: ${results.tracks.size} tracks + ${results.uncertainTracks.size} uncertain for '$trimmedForQuery'")
+            Timber.d("Discovery[$myGen]: ${latestResults.tracks.size} tracks + ${latestResults.uncertainTracks.size} uncertain for '$trimmedForQuery'")
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -466,6 +535,7 @@ class DiscoveryViewModel internal constructor(
             _uiState.update {
                 it.copy(
                     isSearching = false,
+                    extractionStage = ExtractionStage.FAILED,
                     error = "Search failed: ${e.message ?: "Network error"}",
                 )
             }
@@ -476,8 +546,39 @@ class DiscoveryViewModel internal constructor(
         }
     }
 
+    fun cancelActiveSearchOrResolution() {
+        searchGeneration.incrementAndGet()
+        explicitSearchJob?.cancel()
+        detailResolutionJob?.cancel()
+        playResolutionJob?.cancel()
+        inFlightSearchKey = null
+        _uiState.update {
+            it.copy(
+                isSearching = false,
+                resolvingTrackId = null,
+                extractionStage = ExtractionStage.IDLE,
+                trackDetails = it.trackDetails?.copy(isLoadingAlternatives = false, isInspectingCandidate = false),
+            )
+        }
+    }
+
+    fun retryLastSearch() {
+        val current = _rawQuery.value.trim()
+        if (current.isNotEmpty()) {
+            inFlightSearchKey = null
+            submitExplicitSearch(current, _selectedProvider.value)
+        } else {
+            lastSubmittedSpec?.let { spec ->
+                inFlightSearchKey = null
+                submitExplicitSearch(spec.raw, spec.provider)
+            }
+        }
+    }
+
     fun openTrackDetails(track: RemoteTrack) {
-        viewModelScope.launch {
+        // Dedicated canonical resolution lifecycle: never cancelled by Discovery typing or search updates.
+        detailResolutionJob?.cancel()
+        detailResolutionJob = viewModelScope.launch {
             val localSong = withContext(ioDispatcher) {
                 songRepository.findMatchingLocalSong(
                     title = track.title,
@@ -491,7 +592,12 @@ class DiscoveryViewModel internal constructor(
                 (it.provider == track.provider.name && it.sourceTrackId == track.id) ||
                     (track.downloadUrl != null && it.title.equals(track.title, true) && it.artist.equals(track.artist, true) && it.status.isActive)
             }
+            val needsCandidateInspection = track.resolutionState == TrackResolutionState.UNINSPECTED_CANDIDATE ||
+                (track.provider == ProviderType.EXTRACTOR && !track.canDownload && !track.extractorTargetUrl.isNullOrBlank())
+
             val explanation = when {
+                needsCandidateInspection ->
+                    "Inspecting source streams and verifying format availability…"
                 track.canDownload -> null
                 track.provider == ProviderType.SPOTIFY ->
                     "Spotify identifies recording metadata cleanly, but does not offer direct audio downloads. Search open-access sources below or attach an authorized HTTPS audio URL."
@@ -503,19 +609,66 @@ class DiscoveryViewModel internal constructor(
 
             _uiState.update {
                 it.copy(
+                    extractionStage = if (needsCandidateInspection) ExtractionStage.RESOLVING_MEDIA else it.extractionStage,
                     trackDetails = TrackDetailsState(
                         track = track,
                         selectedFormat = track.availableFormats.firstOrNull(),
                         localExistingSong = localSong,
                         existingQueueJob = existingJob,
-                        isLoadingAlternatives = !track.canDownload,
+                        isLoadingAlternatives = !track.canDownload && !needsCandidateInspection,
+                        isInspectingCandidate = needsCandidateInspection,
                         availabilityExplanation = explanation,
                     )
                 )
             }
 
-            if (!track.canDownload) {
-                loadAlternativesForDetails(track)
+            if (needsCandidateInspection) {
+                inspectCandidateForDetails(track)
+            } else if (!track.canDownload) {
+                loadAlternativesIntoDetails(track)
+            }
+        }
+    }
+
+    fun retryTrackInspection() {
+        val track = _uiState.value.trackDetails?.track ?: return
+        openTrackDetails(track)
+    }
+
+    private suspend fun inspectCandidateForDetails(track: RemoteTrack) {
+        val inspectedRes = withContext(ioDispatcher) {
+            precisionEngine.inspectExtractorCandidate(track)
+        }
+        _uiState.update { st ->
+            val details = st.trackDetails ?: return@update st
+            if (details.track.id != track.id || details.track.provider != track.provider) return@update st
+            when (inspectedRes) {
+                is FsxResult.Success -> {
+                    val inspected = inspectedRes.data
+                    val updatedList = st.remoteResults.map { item ->
+                        if (item.provider == inspected.provider && item.id == inspected.id) inspected else item
+                    }
+                    st.copy(
+                        remoteResults = updatedList,
+                        extractionStage = ExtractionStage.IDLE,
+                        trackDetails = details.copy(
+                            track = inspected,
+                            selectedFormat = inspected.availableFormats.firstOrNull(),
+                            isInspectingCandidate = false,
+                            inspectionError = null,
+                            availabilityExplanation = if (inspected.canDownload) null else "Inspected source is stream-only or unavailable.",
+                        )
+                    )
+                }
+                is FsxResult.Error -> st.copy(
+                    extractionStage = ExtractionStage.FAILED,
+                    trackDetails = details.copy(
+                        isInspectingCandidate = false,
+                        inspectionError = inspectedRes.userMessage(),
+                        availabilityExplanation = inspectedRes.userMessage(),
+                    )
+                )
+                is FsxResult.Loading -> st
             }
         }
     }
@@ -528,27 +681,32 @@ class DiscoveryViewModel internal constructor(
 
     fun findAlternativeProviders() {
         val current = _uiState.value.trackDetails?.track ?: return
-        _uiState.update { st ->
-            st.copy(trackDetails = st.trackDetails?.copy(isLoadingAlternatives = true))
-        }
-        loadAlternativesForDetails(current)
-    }
-
-    private fun loadAlternativesForDetails(track: RemoteTrack) {
-        viewModelScope.launch {
-            val alts = withContext(ioDispatcher) {
-                runCatching { precisionEngine.findDownloadAlternatives(track) }.getOrDefault(emptyList())
-            }
+        detailResolutionJob?.cancel()
+        detailResolutionJob = viewModelScope.launch {
             _uiState.update { st ->
-                val details = st.trackDetails ?: return@update st
-                if (details.track.id != track.id || details.track.provider != track.provider) return@update st
                 st.copy(
-                    trackDetails = details.copy(
-                        alternativeCandidates = alts,
-                        isLoadingAlternatives = false,
-                    )
+                    extractionStage = ExtractionStage.SEARCHING_SOURCES,
+                    trackDetails = st.trackDetails?.copy(isLoadingAlternatives = true, inspectionError = null),
                 )
             }
+            loadAlternativesIntoDetails(current)
+        }
+    }
+
+    private suspend fun loadAlternativesIntoDetails(track: RemoteTrack) {
+        val alts = withContext(ioDispatcher) {
+            runCatching { precisionEngine.findDownloadAlternatives(track) }.getOrDefault(emptyList())
+        }
+        _uiState.update { st ->
+            val details = st.trackDetails ?: return@update st
+            if (details.track.id != track.id || details.track.provider != track.provider) return@update st
+            st.copy(
+                extractionStage = ExtractionStage.IDLE,
+                trackDetails = details.copy(
+                    alternativeCandidates = alts,
+                    isLoadingAlternatives = false,
+                )
+            )
         }
     }
 
@@ -776,13 +934,49 @@ class DiscoveryViewModel internal constructor(
             onPlayOffline(existing)
             return
         }
-        buildPlaybackRequest(track, selectedFormat)?.let { req ->
-            onPlayOnline(req)
-            return
+        if (track.resolutionState != TrackResolutionState.UNINSPECTED_CANDIDATE) {
+            buildPlaybackRequest(track, selectedFormat)?.let { req ->
+                onPlayOnline(req)
+                return
+            }
         }
-        // Lazy source lookup for Spotify / Catalog metadata-only tracks
-        viewModelScope.launch {
-            _uiState.update { it.copy(resolvingTrackId = track.id, error = null) }
+        // Dedicated play resolution job (independent of search lifecycle)
+        playResolutionJob?.cancel()
+        playResolutionJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    resolvingTrackId = track.id,
+                    extractionStage = if (track.resolutionState == TrackResolutionState.UNINSPECTED_CANDIDATE) {
+                        ExtractionStage.RESOLVING_MEDIA
+                    } else {
+                        ExtractionStage.SEARCHING_SOURCES
+                    },
+                    error = null,
+                )
+            }
+            if (track.resolutionState == TrackResolutionState.UNINSPECTED_CANDIDATE) {
+                val inspectedRes = withContext(ioDispatcher) {
+                    precisionEngine.inspectExtractorCandidate(track)
+                }
+                _uiState.update { it.copy(resolvingTrackId = null) }
+                when (inspectedRes) {
+                    is FsxResult.Success -> {
+                        val req = buildPlaybackRequest(inspectedRes.data, selectedFormat)
+                        _uiState.update {
+                            it.copy(
+                                extractionStage = if (req != null) ExtractionStage.READY_TO_PLAY else ExtractionStage.FAILED,
+                            )
+                        }
+                        if (req != null) onPlayOnline(req) else openTrackDetails(inspectedRes.data)
+                    }
+                    is FsxResult.Error -> _uiState.update {
+                        it.copy(extractionStage = ExtractionStage.FAILED, error = inspectedRes.userMessage())
+                    }
+                    is FsxResult.Loading -> Unit
+                }
+                return@launch
+            }
+
             val res = withContext(ioDispatcher) {
                 precisionEngine.resolveActionableSourceForTrack(track)
             }
@@ -796,6 +990,9 @@ class DiscoveryViewModel internal constructor(
                         isrc = best.isrc ?: track.isrc,
                     )
                     val req = enriched?.let { buildPlaybackRequest(it) }
+                    _uiState.update {
+                        it.copy(extractionStage = if (req != null) ExtractionStage.READY_TO_PLAY else ExtractionStage.IDLE)
+                    }
                     if (req != null) {
                         onPlayOnline(req)
                     } else {
@@ -803,7 +1000,7 @@ class DiscoveryViewModel internal constructor(
                     }
                 }
                 is FsxResult.Error -> {
-                    _uiState.update { it.copy(error = res.userMessage()) }
+                    _uiState.update { it.copy(extractionStage = ExtractionStage.FAILED, error = res.userMessage()) }
                 }
                 is FsxResult.Loading -> Unit
             }

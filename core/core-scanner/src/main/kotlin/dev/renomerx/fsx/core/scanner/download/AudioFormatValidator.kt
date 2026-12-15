@@ -204,10 +204,10 @@ object AudioFormatValidator {
         else -> null
     }
 
-    private fun extensionToMime(ext: String): String = when (ext) {
+    internal fun extensionToMime(ext: String): String = when (ext.lowercase()) {
         "mp3" -> "audio/mpeg"
         "flac" -> "audio/flac"
-        "m4a" -> "audio/mp4"
+        "m4a", "mp4" -> "audio/mp4"
         "ogg" -> "audio/ogg"
         "opus" -> "audio/opus"
         "wav" -> "audio/wav"

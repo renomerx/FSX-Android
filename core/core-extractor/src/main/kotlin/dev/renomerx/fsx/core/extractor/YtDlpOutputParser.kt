@@ -14,23 +14,57 @@ import dev.renomerx.fsx.core.provider.TrackResolutionState
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
 import kotlin.math.roundToInt
 
+sealed interface YtDlpParseOutcome {
+    data class Parsed(
+        val tracks: List<RemoteTrack>,
+        val rawEntryCount: Int,
+        val skippedNullEntries: Int = 0,
+        val skippedInvalidEntries: Int = 0,
+    ) : YtDlpParseOutcome
+
+    data class EmptySearch(
+        val rawEntryCount: Int = 0,
+        val skippedNullEntries: Int = 0,
+    ) : YtDlpParseOutcome
+
+    data class EmptyOutput(val reason: String) : YtDlpParseOutcome
+
+    data class MalformedOutput(val reason: String) : YtDlpParseOutcome
+}
+
 /**
- * Pure JVM parser for `yt-dlp --dump-single-json` outputs, format lists,
- * transfer progress lines, and typed extraction errors.
+ * Pure JVM parser for `yt-dlp` JSON outputs (`--dump-single-json`, playlist `entries`,
+ * NDJSON line-oriented JSON), format lists, transfer progress lines, and typed extraction errors.
  */
 object YtDlpOutputParser {
+
+    private const val MAX_JSON_CHARS = 12 * 1024 * 1024
+    private val RESTRICTED_AVAILABILITY = setOf(
+        "subscriber_only",
+        "premium_only",
+        "needs_auth",
+        "registered_only",
+        "private",
+    )
+    private val NON_AUDIO_EXTS = setOf(
+        "mhtml", "jpg", "jpeg", "png", "webp", "gif",
+        "vtt", "ttml", "srv1", "srv2", "srv3", "srt", "ass", "lrc",
+    )
+    private val AUDIO_ONLY_EXTS = setOf("m4a", "mp3", "opus", "ogg", "flac", "wav", "aac", "oga", "weba")
 
     private val jsonParser = Json {
         ignoreUnknownKeys = true
@@ -66,6 +100,15 @@ object YtDlpOutputParser {
             ) {
                 return null
             }
+            if (addr is Inet4Address) {
+                val first = addr.address[0].toInt() and 0xFF
+                val second = addr.address[1].toInt() and 0xFF
+                if (first == 0 || (first == 100 && second in 64..127)) return null
+            }
+            if (addr is Inet6Address) {
+                val first = addr.address[0].toInt() and 0xFF
+                if ((first and 0xFE) == 0xFC) return null
+            }
         }
         return uri.toString()
     }
@@ -73,18 +116,132 @@ object YtDlpOutputParser {
     fun parseSingleOrPlaylistJson(
         rawJson: String,
         fallbackPlatform: String? = null,
-    ): List<RemoteTrack> {
-        val clean = rawJson.trim()
-        if (clean.isEmpty()) return emptyList()
-        val root = runCatching { jsonParser.parseToJsonElement(clean) as? JsonObject }.getOrNull() ?: return emptyList()
+    ): List<RemoteTrack> = when (val outcome = parseStructuredOutput(rawJson, fallbackPlatform)) {
+        is YtDlpParseOutcome.Parsed -> outcome.tracks
+        else -> emptyList()
+    }
 
-        val entries = root["entries"] as? JsonArray
-        return if (entries != null) {
-            entries.mapNotNull { entry ->
-                (entry as? JsonObject)?.let { parseEntryNode(it, fallbackPlatform) }
+    fun parseStructuredOutput(
+        rawOutput: String,
+        fallbackPlatform: String? = null,
+    ): YtDlpParseOutcome {
+        val clean = rawOutput.trim()
+        if (clean.isEmpty()) {
+            return YtDlpParseOutcome.EmptyOutput("Extractor produced empty stdout.")
+        }
+        if (clean.length > MAX_JSON_CHARS) {
+            return YtDlpParseOutcome.MalformedOutput("Extractor output exceeded bounded parser limit (${clean.length} chars).")
+        }
+
+        // 1. Try single JSON document (single media or playlist with `entries`)
+        val singleRoot = runCatching { jsonParser.parseToJsonElement(clean) }.getOrNull()
+        if (singleRoot != null) {
+            return when (singleRoot) {
+                is JsonObject -> parseRootObject(singleRoot, fallbackPlatform)
+                is JsonArray -> parseEntriesArray(singleRoot, fallbackPlatform)
+                else -> YtDlpParseOutcome.MalformedOutput("Unexpected top-level JSON primitive.")
             }
+        }
+
+        // 2. Try line-oriented NDJSON objects (e.g. `--dump-json` or line-delimited playlist entries)
+        val lines = clean.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("{") }
+            .toList()
+        if (lines.isEmpty()) {
+            return YtDlpParseOutcome.MalformedOutput("Output is not valid yt-dlp JSON or NDJSON.")
+        }
+
+        val collected = mutableListOf<RemoteTrack>()
+        var skippedInvalid = 0
+        var parsedJsonLines = 0
+        for (line in lines) {
+            val obj = runCatching { jsonParser.parseToJsonElement(line) as? JsonObject }.getOrNull()
+            if (obj == null) {
+                skippedInvalid++
+                continue
+            }
+            parsedJsonLines++
+            when (val lineOutcome = parseRootObject(obj, fallbackPlatform)) {
+                is YtDlpParseOutcome.Parsed -> {
+                    collected += lineOutcome.tracks
+                    skippedInvalid += lineOutcome.skippedInvalidEntries
+                }
+                is YtDlpParseOutcome.EmptySearch -> Unit
+                else -> skippedInvalid++
+            }
+        }
+
+        if (parsedJsonLines == 0) {
+            return YtDlpParseOutcome.MalformedOutput("Failed to parse any valid JSON object from line-oriented output.")
+        }
+        return if (collected.isNotEmpty()) {
+            YtDlpParseOutcome.Parsed(
+                tracks = collected,
+                rawEntryCount = parsedJsonLines,
+                skippedInvalidEntries = skippedInvalid,
+            )
         } else {
-            listOfNotNull(parseEntryNode(root, fallbackPlatform))
+            YtDlpParseOutcome.EmptySearch(rawEntryCount = parsedJsonLines)
+        }
+    }
+
+    private fun parseRootObject(
+        root: JsonObject,
+        fallbackPlatform: String?,
+    ): YtDlpParseOutcome {
+        val entriesEl = root["entries"]
+        if (entriesEl is JsonArray) {
+            return parseEntriesArray(entriesEl, fallbackPlatform)
+        }
+        if (entriesEl is JsonNull) {
+            return YtDlpParseOutcome.EmptySearch(rawEntryCount = 0)
+        }
+        val single = parseEntryNode(root, fallbackPlatform)
+        return if (single != null) {
+            YtDlpParseOutcome.Parsed(tracks = listOf(single), rawEntryCount = 1)
+        } else {
+            // Check if this was a playlist wrapper with _type=playlist and no entries
+            if (root.str("_type") == "playlist") {
+                YtDlpParseOutcome.EmptySearch(rawEntryCount = 0)
+            } else {
+                YtDlpParseOutcome.MalformedOutput("Media JSON node missing required id or title.")
+            }
+        }
+    }
+
+    private fun parseEntriesArray(
+        entries: JsonArray,
+        fallbackPlatform: String?,
+    ): YtDlpParseOutcome {
+        if (entries.isEmpty()) {
+            return YtDlpParseOutcome.EmptySearch(rawEntryCount = 0)
+        }
+        val parsed = mutableListOf<RemoteTrack>()
+        var skippedNull = 0
+        var skippedInvalid = 0
+        for (el in entries) {
+            when (el) {
+                is JsonNull -> skippedNull++
+                is JsonObject -> {
+                    val track = parseEntryNode(el, fallbackPlatform)
+                    if (track != null) parsed += track else skippedInvalid++
+                }
+                else -> skippedInvalid++
+            }
+        }
+        return if (parsed.isNotEmpty()) {
+            YtDlpParseOutcome.Parsed(
+                tracks = parsed,
+                rawEntryCount = entries.size,
+                skippedNullEntries = skippedNull,
+                skippedInvalidEntries = skippedInvalid,
+            )
+        } else {
+            YtDlpParseOutcome.EmptySearch(
+                rawEntryCount = entries.size,
+                skippedNullEntries = skippedNull,
+            )
         }
     }
 
@@ -97,14 +254,20 @@ object YtDlpOutputParser {
             ?: node.str("title")?.takeIf { it.isNotBlank() }
             ?: return null)
             .trim()
-        val uploader = node.str("artist")?.takeIf { it.isNotBlank() }
+
+        val verifiedArtist = node.str("artist")?.takeIf { it.isNotBlank() }
             ?: node.str("creator")?.takeIf { it.isNotBlank() }
-            ?: node.str("uploader")?.takeIf { it.isNotBlank() }
+        val rawUploader = node.str("uploader")?.takeIf { it.isNotBlank() }
             ?: node.str("channel")?.takeIf { it.isNotBlank() }
-            ?: ""
-        val cleanArtist = uploader
+        val cleanUploader = rawUploader?.removeSuffix(" - Topic")?.trim()?.takeIf { it.isNotBlank() }
+        val cleanArtist = (verifiedArtist ?: cleanUploader ?: "")
             .removeSuffix(" - Topic")
             .trim()
+        val metadataSource = when {
+            verifiedArtist != null -> "verified_artist"
+            cleanUploader != null -> "uploader_channel"
+            else -> "none"
+        }
 
         val album = node.str("album")?.takeIf { it.isNotBlank() }
         val durationSec = node.dbl("duration") ?: -1.0
@@ -116,23 +279,25 @@ object YtDlpOutputParser {
         val categoriesArr = node["categories"] as? JsonArray
         val genre = node.str("genre")?.takeIf { it.isNotBlank() }
             ?: (categoriesArr?.firstOrNull() as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-        val webpageUrl = node.str("webpage_url")?.takeIf { it.startsWith("https://", true) }
-            ?: node.str("original_url")?.takeIf { it.startsWith("https://", true) }
-            ?: buildCanonicalWebUrl(node.str("extractor_key"), id)
-        val rawThumb = node.str("thumbnail")?.takeIf { it.startsWith("https://", true) }
+
+        val rawPageUrl = node.str("webpage_url")
+            ?: node.str("original_url")
+            ?: node.str("url")?.takeIf { !hasDirectAudioDescriptor(node) }
+            ?: buildCanonicalWebUrl(node.str("extractor_key") ?: node.str("ie_key"), id)
+        val webpageUrl = rawPageUrl?.let { validateSafeHttpsUrl(it) }
+
+        val rawThumb = node.str("thumbnail")?.let { validateSafeHttpsUrl(it) }
             ?: selectBestThumbnail(node["thumbnails"])
         val extractorKey = node.str("extractor_key")
+            ?: node.str("ie_key")
             ?: node.str("extractor")
             ?: fallbackPlatform
         val platformName = humanPlatformName(extractorKey)
 
-        val audioFormats = parseAudioFormats(node["formats"])
-        val directBest = audioFormats.firstOrNull()
-        val hasTarget = !webpageUrl.isNullOrBlank()
-        val isPlayable = audioFormats.isNotEmpty() || hasTarget
-
+        val availability = node.str("availability")?.lowercase()
         val isDrmProtected = node.bool("drm") == true ||
-            (node.str("availability")?.lowercase() in setOf("subscriber_only", "premium_only", "needs_auth"))
+            node.bool("has_drm") == true ||
+            availability in RESTRICTED_AVAILABILITY
 
         if (isDrmProtected) {
             return RemoteTrack(
@@ -154,19 +319,40 @@ object YtDlpOutputParser {
                 downloadUrl = null,
                 quality = AudioQuality.UNKNOWN,
                 fileFormat = null,
-                attribution = "$platformName (Restricted)",
+                attribution = "$platformName (Restricted / Auth Required)",
                 releaseDate = releaseDate,
                 availableFormats = emptyList(),
                 resolutionState = TrackResolutionState.UNAVAILABLE,
                 sourcePlatform = platformName,
                 supportsOnlinePlayback = false,
                 extractorTargetUrl = webpageUrl,
+                uploaderName = cleanUploader,
+                metadataSource = metadataSource,
             )
+        }
+
+        val audioFormats = parseAudioFormats(node["formats"])
+        val topDirectStream = if (audioFormats.isEmpty()) parseTopLevelAudioOption(node) else null
+        val resolvedFormats = if (audioFormats.isNotEmpty()) audioFormats else listOfNotNull(topDirectStream)
+        val directBest = resolvedFormats.firstOrNull()
+
+        // Never treat a webpage URL alone as proof of stream/download availability.
+        val hasVerifiedStream = directBest != null
+        val resolutionState = when {
+            hasVerifiedStream -> TrackResolutionState.DOWNLOAD_READY
+            !webpageUrl.isNullOrBlank() -> TrackResolutionState.UNINSPECTED_CANDIDATE
+            else -> TrackResolutionState.IDENTIFIED_METADATA_ONLY
         }
 
         val label = directBest?.let { fmt ->
             val kb = fmt.bitrateKbps?.let { " $it kbps" }.orEmpty()
             "${fmt.format.uppercase()}$kb"
+        }
+
+        val attribution = if (hasVerifiedStream) {
+            "$platformName via yt-dlp"
+        } else {
+            "$platformName candidate (inspect media to verify stream)"
         }
 
         return RemoteTrack(
@@ -182,23 +368,59 @@ object YtDlpOutputParser {
             isrc = node.str("isrc")?.takeIf { it.isNotBlank() },
             externalUrl = webpageUrl,
             provider = ProviderType.EXTRACTOR,
-            canStream = isPlayable,
-            canDownload = isPlayable,
+            canStream = hasVerifiedStream,
+            canDownload = hasVerifiedStream,
             streamUrl = directBest?.downloadUrl,
-            downloadUrl = webpageUrl,
-            quality = directBest?.quality ?: AudioQuality.HIGH,
-            fileFormat = directBest?.format ?: "m4a",
-            attribution = "$platformName via yt-dlp",
+            downloadUrl = if (hasVerifiedStream) (webpageUrl ?: directBest?.downloadUrl) else null,
+            quality = directBest?.quality ?: AudioQuality.UNKNOWN,
+            fileFormat = directBest?.format,
+            attribution = attribution,
             releaseDate = releaseDate,
-            availableFormats = audioFormats,
+            availableFormats = resolvedFormats,
             bitrateKbps = directBest?.bitrateKbps,
             fileSizeBytes = directBest?.fileSizeBytes,
-            resolutionState = if (audioFormats.isNotEmpty()) TrackResolutionState.DOWNLOAD_READY else TrackResolutionState.STREAM_READY,
+            resolutionState = resolutionState,
             sourcePlatform = platformName,
             streamFormatLabel = label,
-            supportsOnlinePlayback = isPlayable,
+            supportsOnlinePlayback = hasVerifiedStream,
             extractorTargetUrl = webpageUrl,
             preferredFormatId = directBest?.formatId,
+            uploaderName = cleanUploader,
+            metadataSource = metadataSource,
+        )
+    }
+
+    private fun hasDirectAudioDescriptor(node: JsonObject): Boolean {
+        val ext = node.str("ext")?.lowercase()?.trim()
+        val acodec = node.str("acodec")?.lowercase()?.trim()
+        return (ext != null && ext in AUDIO_ONLY_EXTS) || (!acodec.isNullOrBlank() && acodec != "none")
+    }
+
+    private fun parseTopLevelAudioOption(node: JsonObject): AudioFormatOption? {
+        if (node.bool("drm") == true || node.bool("has_drm") == true) return null
+        val url = node.str("url")?.let { validateSafeHttpsUrl(it) } ?: return null
+        val ext = node.str("ext")?.lowercase()?.trim() ?: return null
+        if (ext in NON_AUDIO_EXTS) return null
+        val acodec = node.str("acodec")?.lowercase()?.trim().orEmpty()
+        val vcodec = node.str("vcodec")?.lowercase()?.trim().orEmpty()
+        if (acodec == "none") return null
+        val isAudioOnly = vcodec == "none" || (vcodec.isBlank() && ext in AUDIO_ONLY_EXTS)
+        if (!isAudioOnly) return null
+
+        val abr = node.dbl("abr")?.takeIf { it > 0.0 }?.roundToInt()
+            ?: node.dbl("tbr")?.takeIf { it > 0.0 }?.roundToInt()
+        val normalizedExt = if (ext == "webm" && "opus" in acodec) "opus" else ext
+        val quality = qualityFromParams(normalizedExt, abr)
+        return AudioFormatOption(
+            format = normalizedExt,
+            quality = quality,
+            bitrateKbps = abr,
+            fileSizeBytes = node.lng("filesize") ?: node.lng("filesize_approx"),
+            downloadUrl = url,
+            formatId = node.str("format_id"),
+            codec = acodec.ifBlank { null },
+            sampleRateHz = node.int("asr")?.takeIf { it > 0 },
+            isAudioOnly = true,
         )
     }
 
@@ -211,28 +433,38 @@ object YtDlpOutputParser {
         val root = runCatching { jsonParser.parseToJsonElement(rawJson.trim()) as? JsonObject }.getOrNull() ?: return null
         val entries = root["entries"] as? JsonArray
         val targetNode = if (entries != null) {
-            entries.firstOrNull() as? JsonObject ?: return null
+            entries.firstNotNullOfOrNull { it as? JsonObject } ?: return null
         } else {
             root
         }
 
+        if (targetNode.bool("drm") == true ||
+            targetNode.bool("has_drm") == true ||
+            targetNode.str("availability")?.lowercase() in RESTRICTED_AVAILABILITY
+        ) {
+            return null
+        }
+
         val formats = parseAudioFormats(targetNode["formats"])
         if (formats.isEmpty()) {
-            val topUrl = targetNode.str("url")?.takeIf { it.startsWith("https://", true) } ?: return null
-            val ext = targetNode.str("ext")?.lowercase() ?: "m4a"
+            val topOpt = parseTopLevelAudioOption(targetNode) ?: return null
+            val headersMap = extractHeaders(targetNode["http_headers"])
             return ExtractedStreamResult(
-                streamUrl = topUrl,
+                streamUrl = topOpt.downloadUrl,
                 canonicalId = canonicalId,
-                formatId = targetNode.str("format_id"),
-                formatExt = ext,
-                codec = targetNode.str("acodec"),
-                bitrateKbps = targetNode.dbl("abr")?.takeIf { it > 0 }?.roundToInt(),
-                mimeType = extensionToMimeType(ext),
+                formatId = topOpt.formatId,
+                formatExt = topOpt.format,
+                codec = topOpt.codec,
+                bitrateKbps = topOpt.bitrateKbps,
+                mimeType = extensionToMimeType(topOpt.format),
                 durationMs = targetNode.dbl("duration")?.takeIf { it > 0 }?.let { (it * 1000).toLong() },
-                artworkUrl = targetNode.str("thumbnail")?.takeIf { it.startsWith("https://", true) },
+                httpHeaders = headersMap,
+                artworkUrl = targetNode.str("thumbnail")?.let { validateSafeHttpsUrl(it) }
+                    ?: selectBestThumbnail(targetNode["thumbnails"]),
                 title = targetNode.str("track")?.takeIf { it.isNotBlank() } ?: targetNode.str("title"),
-                artist = targetNode.str("artist")?.takeIf { it.isNotBlank() } ?: targetNode.str("uploader"),
-                sourcePlatform = humanPlatformName(targetNode.str("extractor_key")),
+                artist = (targetNode.str("artist")?.takeIf { it.isNotBlank() }
+                    ?: targetNode.str("uploader"))?.removeSuffix(" - Topic")?.trim(),
+                sourcePlatform = humanPlatformName(targetNode.str("extractor_key") ?: targetNode.str("extractor")),
             )
         }
 
@@ -245,14 +477,10 @@ object YtDlpOutputParser {
                     ?: formats.first()
             }
 
-        val headersMap = mutableMapOf<String, String>()
         val rawFormatNode = (targetNode["formats"] as? JsonArray)
             ?.mapNotNull { it as? JsonObject }
             ?.firstOrNull { it.str("format_id") == chosen.formatId }
-        (rawFormatNode?.get("http_headers") as? JsonObject)?.forEach { (k, v) ->
-            val value = (v as? JsonPrimitive)?.contentOrNull
-            if (!value.isNullOrBlank()) headersMap[k] = value
-        }
+        val headersMap = extractHeaders(rawFormatNode?.get("http_headers") ?: targetNode["http_headers"])
 
         return ExtractedStreamResult(
             streamUrl = chosen.downloadUrl,
@@ -264,12 +492,12 @@ object YtDlpOutputParser {
             mimeType = extensionToMimeType(chosen.format),
             durationMs = targetNode.dbl("duration")?.takeIf { it > 0 }?.let { (it * 1000).toLong() },
             httpHeaders = headersMap,
-            artworkUrl = targetNode.str("thumbnail")?.takeIf { it.startsWith("https://", true) }
+            artworkUrl = targetNode.str("thumbnail")?.let { validateSafeHttpsUrl(it) }
                 ?: selectBestThumbnail(targetNode["thumbnails"]),
             title = targetNode.str("track")?.takeIf { it.isNotBlank() } ?: targetNode.str("title"),
             artist = (targetNode.str("artist")?.takeIf { it.isNotBlank() }
                 ?: targetNode.str("uploader"))?.removeSuffix(" - Topic")?.trim(),
-            sourcePlatform = humanPlatformName(targetNode.str("extractor_key")),
+            sourcePlatform = humanPlatformName(targetNode.str("extractor_key") ?: targetNode.str("extractor")),
         )
     }
 
@@ -278,17 +506,17 @@ object YtDlpOutputParser {
         val parsed = mutableListOf<AudioFormatOption>()
         for (el in formatsArray) {
             val fmt = el as? JsonObject ?: continue
-            val url = fmt.str("url")?.takeIf { it.startsWith("https://", true) } ?: continue
+            val url = fmt.str("url")?.let { validateSafeHttpsUrl(it) } ?: continue
             val ext = fmt.str("ext")?.lowercase()?.trim() ?: continue
-            if (ext in setOf("mhtml", "jpg", "png", "webp", "vtt", "ttml", "srv3")) continue
+            if (ext in NON_AUDIO_EXTS) continue
             val acodec = fmt.str("acodec")?.lowercase()?.trim().orEmpty()
             val vcodec = fmt.str("vcodec")?.lowercase()?.trim().orEmpty()
             if (acodec == "none") continue
             val protocol = fmt.str("protocol")?.lowercase().orEmpty()
             if ("m3u8" in protocol && vcodec != "none" && acodec.isBlank()) continue
-            if (fmt.bool("has_drm") == true) continue
+            if (fmt.bool("has_drm") == true || fmt.bool("drm") == true) continue
 
-            val isAudioOnly = vcodec == "none" || vcodec.isBlank() || ext in setOf("m4a", "mp3", "opus", "ogg", "flac", "wav", "aac")
+            val isAudioOnly = vcodec == "none" || (vcodec.isBlank() && ext in AUDIO_ONLY_EXTS)
             if (!isAudioOnly) continue
 
             val abr = fmt.dbl("abr")?.takeIf { it > 0.0 }?.roundToInt()
@@ -297,17 +525,10 @@ object YtDlpOutputParser {
             val size = fmt.lng("filesize")?.takeIf { it > 0L }
                 ?: fmt.lng("filesize_approx")?.takeIf { it > 0L }
             val normalizedExt = if (ext == "webm" && "opus" in acodec) "opus" else ext
-            val quality = when {
-                normalizedExt == "flac" || normalizedExt == "wav" -> AudioQuality.LOSSLESS
-                (abr ?: 0) >= 128 -> AudioQuality.HIGH
-                (abr ?: 0) >= 64 -> AudioQuality.MEDIUM
-                abr != null -> AudioQuality.LOW
-                else -> AudioQuality.UNKNOWN
-            }
 
             parsed += AudioFormatOption(
                 format = normalizedExt,
-                quality = quality,
+                quality = qualityFromParams(normalizedExt, abr),
                 bitrateKbps = abr,
                 fileSizeBytes = size,
                 downloadUrl = url,
@@ -364,31 +585,42 @@ object YtDlpOutputParser {
         return null
     }
 
-    fun classifyYtDlpError(stderr: String?): Pair<ErrorCode, String> {
+    fun classifyYtDlpError(stderr: String?, exitCode: Int? = null): Pair<ErrorCode, String> {
         val msg = stderr?.trim().orEmpty()
         val low = msg.lowercase()
         return when {
-            "sign in to confirm" in low || "not a bot" in low || "captcha" in low ->
-                ErrorCode.CHALLENGE_REQUIRED to "Source requested interactive verification / bot check."
+            "sign in to confirm" in low || "not a bot" in low || "captcha" in low || "cookies" in low && "required" in low ->
+                ErrorCode.CHALLENGE_REQUIRED to "Source requested interactive verification or bot check."
             "429" in low || "too many requests" in low || "rate limit" in low ->
                 ErrorCode.RATE_LIMITED to "Source rate limit reached; try again shortly."
-            "403" in low || "forbidden" in low || "private video" in low || "members-only" in low ->
-                ErrorCode.UNAUTHORIZED to "Source denied access (private, gated, or forbidden)."
-            "drm" in low ->
+            "403" in low || "forbidden" in low || "private video" in low || "members-only" in low ||
+                "join this channel" in low || "age-restricted" in low || "login required" in low ->
+                ErrorCode.UNAUTHORIZED to "Source denied access (private, age-gated, members-only, or forbidden)."
+            "drm" in low || "widevine" in low || "fairplay" in low ->
                 ErrorCode.UNSUPPORTED_TRACK to "DRM-protected streams cannot be extracted."
-            "video unavailable" in low || "does not exist" in low || "404" in low || "removed" in low ->
+            "unsupported url" in low || "no suitable extractor" in low ->
+                ErrorCode.UNSUPPORTED_TRACK to "This media URL is not supported by the extractor runtime."
+            "video unavailable" in low || "does not exist" in low || "404" in low || "removed" in low ||
+                "account associated with this video has been terminated" in low ->
                 ErrorCode.FILE_NOT_FOUND to "Media entry is unavailable or removed at source."
             "timed out" in low || "timeout" in low ->
                 ErrorCode.TIMEOUT to "Media extractor timed out while contacting source."
-            "unable to resolve" in low || "network" in low || "connection reset" in low || "ssl" in low ->
-                ErrorCode.NETWORK_ERROR to "Network error during media extraction."
+            "certificate" in low || "ssl" in low || "unable to resolve" in low || "failed to resolve" in low ||
+                "network is unreachable" in low || "connection reset" in low || "connection refused" in low ||
+                "temporary failure in name resolution" in low || "urlopen error" in low ->
+                ErrorCode.NETWORK_ERROR to "Network or TLS error during media extraction."
             "no space left" in low ->
                 ErrorCode.INSUFFICIENT_STORAGE to "Insufficient device storage during extraction."
             "ffmpeg" in low || "postprocessing" in low ->
                 ErrorCode.PROCESSING_FAILED to "FFmpeg post-processing failed during extraction."
+            msg.isNotBlank() -> {
+                val tail = ManagedSubprocessRunner.sanitizeForLogs(
+                    msg.lineSequence().lastOrNull { it.isNotBlank() }?.take(180).orEmpty()
+                )
+                ErrorCode.EXTRACTION_FAILED to (tail.ifBlank { "Media extractor failed (exit ${exitCode ?: -1})." })
+            }
             else ->
-                ErrorCode.EXTRACTION_FAILED to (msg.lineSequence().lastOrNull { it.isNotBlank() }?.take(160)
-                    ?: "Media extractor failed to acquire track.")
+                ErrorCode.EXTRACTION_FAILED to "Media extractor exited with status ${exitCode ?: -1} without error output."
         }
     }
 
@@ -396,11 +628,29 @@ object YtDlpOutputParser {
         "mp3" -> "audio/mpeg"
         "m4a", "aac", "mp4" -> "audio/mp4"
         "opus" -> "audio/opus"
-        "ogg" -> "audio/ogg"
-        "webm" -> "audio/webm"
+        "ogg", "oga" -> "audio/ogg"
+        "webm", "weba" -> "audio/webm"
         "flac" -> "audio/flac"
         "wav" -> "audio/wav"
         else -> "audio/mp4"
+    }
+
+    private fun qualityFromParams(ext: String, abr: Int?): AudioQuality = when {
+        ext == "flac" || ext == "wav" -> AudioQuality.LOSSLESS
+        (abr ?: 0) >= 128 -> AudioQuality.HIGH
+        (abr ?: 0) >= 64 -> AudioQuality.MEDIUM
+        abr != null -> AudioQuality.LOW
+        else -> AudioQuality.UNKNOWN
+    }
+
+    private fun extractHeaders(element: JsonElement?): Map<String, String> {
+        val obj = element as? JsonObject ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        obj.forEach { (k, v) ->
+            val value = (v as? JsonPrimitive)?.contentOrNull
+            if (!value.isNullOrBlank()) out[k] = value
+        }
+        return out
     }
 
     private fun scaleUnitToBytes(value: Double, unit: String): Long = when (unit.lowercase()) {
@@ -416,7 +666,7 @@ object YtDlpOutputParser {
     private fun selectBestThumbnail(element: JsonElement?): String? {
         val arr = element as? JsonArray ?: return null
         return arr
-            .mapNotNull { (it as? JsonObject)?.str("url")?.takeIf { u -> u.startsWith("https://", true) } }
+            .mapNotNull { (it as? JsonObject)?.str("url")?.let { u -> validateSafeHttpsUrl(u) } }
             .lastOrNull()
     }
 
@@ -429,7 +679,7 @@ object YtDlpOutputParser {
     }
 
     private fun buildCanonicalWebUrl(extractorKey: String?, id: String): String? = when (extractorKey?.lowercase()) {
-        "youtube", "youtubemusic" -> "https://www.youtube.com/watch?v=$id"
+        "youtube", "youtubemusic", "youtubetab" -> "https://www.youtube.com/watch?v=$id"
         else -> null
     }
 

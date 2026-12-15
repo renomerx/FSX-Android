@@ -25,9 +25,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import timber.log.Timber
 import java.io.File
+import java.util.Collections
 import java.util.TreeSet
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -100,12 +102,33 @@ class PlaybackCacheManager @Inject constructor(
     private val cacheDir = File(context.cacheDir, "fsx_media_cache")
     private val evictor = ConfigurableLruCacheEvictor(maxBytes = 512L * 1024L * 1024L)
 
+    private val streamHeadersLock = Any()
+    private val streamHeadersByUrl = object : LinkedHashMap<String, Map<String, String>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean =
+            size > 32
+    }
+
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val headers = lookupStreamHeaders(req.url.toString())
+                if (headers.isEmpty()) {
+                    chain.proceed(req)
+                } else {
+                    val builder = req.newBuilder()
+                    headers.forEach { (name, value) ->
+                        if (req.header(name) == null) {
+                            builder.header(name, value)
+                        }
+                    }
+                    chain.proceed(builder.build())
+                }
+            })
             .build()
     }
 
@@ -165,6 +188,34 @@ class PlaybackCacheManager @Inject constructor(
     fun isCachedCompletely(cacheKey: String, expectedBytes: Long): Boolean {
         if (cacheKey.isBlank() || expectedBytes <= 0L) return false
         return runCatching { cache.isCached(cacheKey, 0L, expectedBytes) }.getOrDefault(false)
+    }
+
+    fun registerStreamHeaders(streamUrl: String, headers: Map<String, String>) {
+        if (streamUrl.isBlank() || headers.isEmpty()) return
+        val allowed = setOf("user-agent", "referer", "origin", "accept", "accept-language")
+        val sanitized = headers.entries
+            .filter { (k, v) ->
+                k.lowercase() in allowed &&
+                    v.isNotBlank() &&
+                    v.none { ch -> ch == '\r' || ch == '\n' }
+            }
+            .associate { (k, v) -> k to v }
+        if (sanitized.isEmpty()) return
+        synchronized(streamHeadersLock) {
+            streamHeadersByUrl[streamUrl] = sanitized
+        }
+    }
+
+    private fun lookupStreamHeaders(requestUrl: String): Map<String, String> =
+        synchronized(streamHeadersLock) {
+            streamHeadersByUrl[requestUrl] ?: emptyMap()
+        }
+
+    fun evictKey(cacheKey: String) {
+        if (cacheKey.isBlank()) return
+        runCatching { cache.removeResource(cacheKey) }
+            .onFailure { Timber.w(it, "Failed to evict stale cache key") }
+        refreshCacheUsage()
     }
 
     fun clearCache(): Long {

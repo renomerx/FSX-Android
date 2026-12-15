@@ -5,6 +5,7 @@
 package dev.renomerx.fsx.core.provider
 
 import dev.renomerx.fsx.core.common.result.FsxResult
+import kotlinx.coroutines.flow.Flow
 
 data class CompositeSearchResults(
     val tracks    : List<RemoteTrack>                    = emptyList(),
@@ -47,7 +48,30 @@ class CompositeTrackResolver(
         query: String,
         providerFilter: List<ProviderType> = emptyList(),
         mode: FsxEngineMode = FsxEngineMode.SMART_DEFAULT,
-    ): CompositeSearchResults = engine.discover(query, mode = mode, providerFilter = providerFilter)
+        includeExtractor: Boolean = true,
+    ): CompositeSearchResults = engine.discover(
+        rawQuery = query,
+        mode = mode,
+        providerFilter = providerFilter,
+        includeExtractor = includeExtractor,
+    )
+
+    fun searchIncremental(
+        query: String,
+        providerFilter: List<ProviderType> = emptyList(),
+        mode: FsxEngineMode = FsxEngineMode.SMART_DEFAULT,
+        includeExtractor: Boolean = true,
+    ): Flow<CompositeSearchResults> = engine.discoverIncremental(
+        rawQuery = query,
+        mode = mode,
+        providerFilter = providerFilter,
+        includeExtractor = includeExtractor,
+    )
+
+    suspend fun inspectExtractorCandidate(
+        track: RemoteTrack,
+        catalogReference: RemoteTrack? = null,
+    ): FsxResult<RemoteTrack> = engine.inspectExtractorCandidate(track, catalogReference)
 
     suspend fun resolveSpotifyTrack(
         identifier: ExternalTrackIdentifier.SpotifyTrack,

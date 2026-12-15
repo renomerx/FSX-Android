@@ -128,11 +128,76 @@ interface CatalogMetadataSource {
 enum class RuntimeInitState {
     UNINITIALIZED,
     INITIALIZING,
+    INITIALIZED,
     READY,
+    CHECKING,
+    DEGRADED,
     UPDATING,
     UNAVAILABLE,
+    FAILED;
+
+    val canAttemptExtraction: Boolean
+        get() = this == INITIALIZED || this == READY || this == CHECKING || this == DEGRADED
+}
+
+enum class RuntimeHealthState {
+    NOT_INITIALIZED,
+    INITIALIZING,
+    INITIALIZED,
+    CHECKING,
+    OPERATIONAL,
+    DEGRADED,
     FAILED,
 }
+
+enum class DiagnosticComponent {
+    PYTHON_EXECUTION,
+    YTDLP_EXECUTION,
+    MEDIA_INFO_RETRIEVAL,
+    STRUCTURED_OUTPUT_PARSING,
+    AUTHORIZED_AUDIO_ACQUISITION,
+    FFMPEG_PROCESSING,
+    MEDIA3_PLAYBACK,
+}
+
+enum class ComponentCheckStatus {
+    NOT_CHECKED,
+    CHECKING,
+    PASSED,
+    DEGRADED,
+    FAILED,
+}
+
+data class DiagnosticCheckResult(
+    val component: DiagnosticComponent,
+    val label: String,
+    val status: ComponentCheckStatus,
+    val summary: String,
+    val durationMs: Long? = null,
+    val checkedAtMs: Long? = null,
+    val detail: String? = null,
+)
+
+data class ExtractionInvocationMetric(
+    val correlationId: String,
+    val processId: String,
+    val operationType: String,
+    val startedAtMs: Long,
+    val queueWaitMs: Long,
+    val startupDurationMs: Long,
+    val executionDurationMs: Long,
+    val totalDurationMs: Long,
+    val exitCode: Int?,
+    val stdoutBytes: Int,
+    val stderrBytes: Int,
+    val parserOutcome: String,
+    val rawCandidateCount: Int = 0,
+    val filteredCandidateCount: Int = 0,
+    val cancellationOrigin: String? = null,
+    val timeoutOrigin: String? = null,
+    val outcomeCode: ErrorCode? = null,
+    val summary: String = "",
+)
 
 data class ExtractionRuntimeDiagnostics(
     val initState: RuntimeInitState,
@@ -143,6 +208,22 @@ data class ExtractionRuntimeDiagnostics(
     val lastUpdatedAtMs: Long? = null,
     val statusMessage: String = "",
     val recoveryHint: String? = null,
+    val healthState: RuntimeHealthState = when (initState) {
+        RuntimeInitState.UNINITIALIZED -> RuntimeHealthState.NOT_INITIALIZED
+        RuntimeInitState.INITIALIZING, RuntimeInitState.UPDATING -> RuntimeHealthState.INITIALIZING
+        RuntimeInitState.INITIALIZED -> RuntimeHealthState.INITIALIZED
+        RuntimeInitState.CHECKING -> RuntimeHealthState.CHECKING
+        RuntimeInitState.READY -> RuntimeHealthState.OPERATIONAL
+        RuntimeInitState.DEGRADED -> RuntimeHealthState.DEGRADED
+        RuntimeInitState.UNAVAILABLE, RuntimeInitState.FAILED -> RuntimeHealthState.FAILED
+    },
+    val pythonVersion: String? = null,
+    val ffprobeAvailable: Boolean = false,
+    val componentChecks: List<DiagnosticCheckResult> = emptyList(),
+    val lastSuccessfulTestAtMs: Long? = null,
+    val lastFailureReason: String? = null,
+    val lastFailureAtMs: Long? = null,
+    val recentMetrics: List<ExtractionInvocationMetric> = emptyList(),
 )
 
 data class ExtractedStreamResult(
@@ -181,7 +262,12 @@ data class ExtractedDownloadResult(
  * only for unit tests or explicitly unsupported environments).
  */
 sealed interface ExtractionCapabilityStatus {
-    data class Available(val engineName: String, val version: String) : ExtractionCapabilityStatus
+    data class Available(
+        val engineName: String,
+        val version: String,
+        val isOperationalVerified: Boolean = false,
+        val isDegraded: Boolean = false,
+    ) : ExtractionCapabilityStatus
     data class Unavailable(
         val componentName: String,
         val reason: String,
@@ -194,15 +280,21 @@ interface PermittedExtractionAdapter {
 
     fun runtimeDiagnostics(): ExtractionRuntimeDiagnostics = when (val st = capabilityStatus()) {
         is ExtractionCapabilityStatus.Available -> ExtractionRuntimeDiagnostics(
-            initState = RuntimeInitState.READY,
+            initState = if (st.isDegraded) RuntimeInitState.DEGRADED else RuntimeInitState.READY,
             ytdlpVersion = st.version,
             ffmpegAvailable = false,
             statusMessage = "${st.engineName} ready (${st.version})",
+            healthState = when {
+                st.isDegraded -> RuntimeHealthState.DEGRADED
+                st.isOperationalVerified -> RuntimeHealthState.OPERATIONAL
+                else -> RuntimeHealthState.INITIALIZED
+            },
         )
         is ExtractionCapabilityStatus.Unavailable -> ExtractionRuntimeDiagnostics(
             initState = RuntimeInitState.UNAVAILABLE,
             statusMessage = st.reason,
             recoveryHint = st.details,
+            healthState = RuntimeHealthState.FAILED,
         )
     }
 
@@ -210,8 +302,20 @@ interface PermittedExtractionAdapter {
 
     suspend fun ensureInitialized(): ExtractionRuntimeDiagnostics = runtimeDiagnostics()
 
+    suspend fun runDiagnostics(includeNetworkProbe: Boolean = true): ExtractionRuntimeDiagnostics =
+        runtimeDiagnostics()
+
+    fun exportSanitizedDiagnosticsReport(): String = runtimeDiagnostics().statusMessage
+
+    fun recentInvocationMetrics(): List<ExtractionInvocationMetric> = emptyList()
+
     suspend fun updateRuntime(): FsxResult<String> = FsxResult.Error(
         message = "Runtime update unsupported by this adapter.",
+        code = ErrorCode.RUNTIME_UPDATE_FAILED,
+    )
+
+    suspend fun rollbackRuntime(): FsxResult<String> = FsxResult.Error(
+        message = "Runtime rollback unsupported by this adapter.",
         code = ErrorCode.RUNTIME_UPDATE_FAILED,
     )
 

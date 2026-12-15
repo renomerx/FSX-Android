@@ -48,6 +48,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -570,22 +572,26 @@ fun SettingsScreen(
 
             // 5. Extraction Runtime & Diagnostics (yt-dlp + FFmpeg)
             item {
+                val clipboardManager = LocalClipboardManager.current
                 SettingsCard(title = "Extraction Runtime & Diagnostics", icon = Icons.Filled.Info) {
                     val rt = uiState.runtimeDiagnostics
                     val diag = uiState.diagnostics
-                    val stateColor = when (rt.initState) {
-                        RuntimeInitState.READY -> FsxColors.EmeraldAccent
-                        RuntimeInitState.INITIALIZING, RuntimeInitState.UPDATING -> Color(0xFF90CAF9)
-                        RuntimeInitState.UNAVAILABLE, RuntimeInitState.FAILED -> FsxColors.Error
-                        RuntimeInitState.UNINITIALIZED -> FsxColors.Warning
+                    val stateColor = when (rt.healthState) {
+                        dev.renomerx.fsx.core.provider.RuntimeHealthState.OPERATIONAL -> FsxColors.EmeraldAccent
+                        dev.renomerx.fsx.core.provider.RuntimeHealthState.INITIALIZED,
+                        dev.renomerx.fsx.core.provider.RuntimeHealthState.INITIALIZING,
+                        dev.renomerx.fsx.core.provider.RuntimeHealthState.CHECKING -> Color(0xFF90CAF9)
+                        dev.renomerx.fsx.core.provider.RuntimeHealthState.DEGRADED,
+                        dev.renomerx.fsx.core.provider.RuntimeHealthState.NOT_INITIALIZED -> FsxColors.Warning
+                        dev.renomerx.fsx.core.provider.RuntimeHealthState.FAILED -> FsxColors.Error
                     }
                     Text(
-                        "yt-dlp Runtime: ${rt.initState.name} ${rt.ytdlpVersion?.let { "• v$it" }.orEmpty()}",
+                        "Health: ${rt.healthState.name} (${rt.initState.name}) ${rt.ytdlpVersion?.let { "• yt-dlp $it" }.orEmpty()}",
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = stateColor,
                     )
                     Text(
-                        "FFmpeg: ${if (rt.ffmpegAvailable) "Ready (${rt.ffmpegVersion ?: "bundled"})" else "Unavailable"}",
+                        "Python: ${rt.pythonVersion ?: "Pending check"} • FFmpeg: ${if (rt.ffmpegAvailable) (rt.ffmpegVersion ?: "Ready") else "Unavailable"}${if (rt.ffprobeAvailable) " (+ffprobe)" else ""}",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (rt.ffmpegAvailable) FsxColors.EmeraldAccent else FsxColors.Warning,
                     )
@@ -602,6 +608,14 @@ fun SettingsScreen(
                         color = FsxColors.TextSecondary,
                         modifier = Modifier.padding(top = 4.dp),
                     )
+                    rt.lastFailureReason?.let { reason ->
+                        Text(
+                            "Last failure: $reason",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FsxColors.Error,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                     rt.recoveryHint?.let { hint ->
                         Text(
                             hint,
@@ -609,6 +623,23 @@ fun SettingsScreen(
                             color = FsxColors.Warning,
                             modifier = Modifier.padding(top = 2.dp),
                         )
+                    }
+                    if (rt.componentChecks.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        rt.componentChecks.forEach { check ->
+                            val checkColor = when (check.status) {
+                                dev.renomerx.fsx.core.provider.ComponentCheckStatus.PASSED -> FsxColors.EmeraldAccent
+                                dev.renomerx.fsx.core.provider.ComponentCheckStatus.DEGRADED -> FsxColors.Warning
+                                dev.renomerx.fsx.core.provider.ComponentCheckStatus.FAILED -> FsxColors.Error
+                                dev.renomerx.fsx.core.provider.ComponentCheckStatus.CHECKING -> Color(0xFF90CAF9)
+                                dev.renomerx.fsx.core.provider.ComponentCheckStatus.NOT_CHECKED -> FsxColors.TextTertiary
+                            }
+                            Text(
+                                "${check.label}: ${check.status.name} — ${check.summary}${check.durationMs?.let { " (${it}ms)" }.orEmpty()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = checkColor,
+                            )
+                        }
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
@@ -622,22 +653,42 @@ fun SettingsScreen(
                         color = FsxColors.TextTertiary,
                     )
                     Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Button(
-                            onClick = viewModel::updateExtractionRuntime,
+                            onClick = { viewModel.runRuntimeDiagnostics(includeNetworkProbe = true) },
                             enabled = !uiState.isUpdatingRuntime,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = FsxColors.EmeraldAccent,
                                 contentColor = FsxColors.Black,
                             ),
                         ) {
-                            Text(if (uiState.isUpdatingRuntime) "Updating…" else "Update yt-dlp", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(if (uiState.isUpdatingRuntime) "Working…" else "Run Diagnostics", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::updateExtractionRuntime,
+                            enabled = !uiState.isUpdatingRuntime,
+                        ) {
+                            Text("Update yt-dlp", color = Color.White, fontSize = 12.sp)
                         }
                         OutlinedButton(
                             onClick = viewModel::reinitializeExtractionRuntime,
                             enabled = !uiState.isUpdatingRuntime,
                         ) {
                             Text("Re-initialize", color = Color.White, fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::rollbackExtractionRuntime,
+                            enabled = !uiState.isUpdatingRuntime,
+                        ) {
+                            Text("Rollback", color = FsxColors.Warning, fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val report = viewModel.exportSanitizedDiagnosticsReport()
+                                clipboardManager.setText(AnnotatedString(report))
+                            },
+                        ) {
+                            Text("Export Report", color = Color(0xFF90CAF9), fontSize = 12.sp)
                         }
                     }
                 }

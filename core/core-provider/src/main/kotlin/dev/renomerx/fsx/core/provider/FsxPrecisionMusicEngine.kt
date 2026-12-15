@@ -9,6 +9,11 @@ import dev.renomerx.fsx.core.common.result.ErrorCode
 import dev.renomerx.fsx.core.common.result.FsxResult
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
 
 enum class FsxEngineMode {
@@ -96,6 +101,7 @@ class FsxPrecisionMusicEngine(
         rawQuery: String,
         mode: FsxEngineMode = FsxEngineMode.SMART_DEFAULT,
         providerFilter: List<ProviderType> = emptyList(),
+        includeExtractor: Boolean = true,
     ): CompositeSearchResults = coroutineScope {
         val classified = when (val c = UniversalInputResolver.classify(rawQuery)) {
             is FsxResult.Success -> c.data
@@ -103,12 +109,7 @@ class FsxPrecisionMusicEngine(
             is FsxResult.Loading -> return@coroutineScope CompositeSearchResults()
         }
 
-        val effectiveFilter = when {
-            providerFilter.isNotEmpty() -> providerFilter
-            mode == FsxEngineMode.ARCHIVE_ORG_ONLY -> listOf(ProviderType.ARCHIVE_ORG)
-            mode == FsxEngineMode.DIRECT_URL_ONLY -> listOf(ProviderType.DIRECT_URL)
-            else -> emptyList()
-        }
+        val effectiveFilter = effectiveProviderFilter(mode, providerFilter)
 
         when (val id = classified.identifier) {
             is ExternalTrackIdentifier.SpotifyTrack,
@@ -137,9 +138,136 @@ class FsxPrecisionMusicEngine(
                     parsedInput = classified,
                     mode = mode,
                     providerFilter = effectiveFilter,
+                    includeExtractor = includeExtractor,
                 )
             }
         }
+    }
+
+    /**
+     * Emits discovery snapshots incrementally as each independent source finishes so
+     * fast catalog results appear immediately without waiting for slower providers or
+     * cold extractor subprocesses.
+     */
+    fun discoverIncremental(
+        rawQuery: String,
+        mode: FsxEngineMode = FsxEngineMode.SMART_DEFAULT,
+        providerFilter: List<ProviderType> = emptyList(),
+        includeExtractor: Boolean = true,
+    ): Flow<CompositeSearchResults> = channelFlow {
+        val classified = when (val c = UniversalInputResolver.classify(rawQuery)) {
+            is FsxResult.Success -> c.data
+            is FsxResult.Error -> {
+                send(CompositeSearchResults(queryError = c))
+                return@channelFlow
+            }
+            is FsxResult.Loading -> return@channelFlow
+        }
+
+        val effectiveFilter = effectiveProviderFilter(mode, providerFilter)
+        val id = classified.identifier
+        if (id !is ExternalTrackIdentifier.Isrc && id !is ExternalTrackIdentifier.FreeTextQuery) {
+            send(discover(rawQuery, mode = mode, providerFilter = providerFilter, includeExtractor = includeExtractor))
+            return@channelFlow
+        }
+
+        val trimmedQuery = rawQuery.trim()
+        val searchDownloadableProviders = registry.resolveSearchProviders(effectiveFilter)
+            .filter { it.supportsDownload && it.supportsSearch }
+
+        val shouldQueryCatalog = catalogSource != null &&
+            mode != FsxEngineMode.ARCHIVE_ORG_ONLY &&
+            mode != FsxEngineMode.DIRECT_URL_ONLY &&
+            effectiveFilter.isEmpty()
+
+        val shouldQueryExtractor = includeExtractor &&
+            mode != FsxEngineMode.ARCHIVE_ORG_ONLY &&
+            mode != FsxEngineMode.DIRECT_URL_ONLY &&
+            (effectiveFilter.isEmpty() || ProviderType.EXTRACTOR in effectiveFilter) &&
+            isExtractionAttemptable()
+
+        val stateMutex = Mutex()
+        var catalogTracks: List<RemoteTrack> = emptyList()
+        var extractedTracks: List<RemoteTrack> = emptyList()
+        val downloadableByProvider = mutableMapOf<ProviderType, List<RemoteTrack>>()
+        val errors = mutableMapOf<ProviderType, FsxResult.Error>()
+
+        suspend fun emitSnapshot() {
+            val snapshot = stateMutex.withLock {
+                mergePrecisionDiscoveryResults(
+                    rawQuery = trimmedQuery,
+                    parsedInput = classified,
+                    catalogTracks = catalogTracks,
+                    extractedTracks = extractedTracks,
+                    downloadableTracks = downloadableByProvider.values.flatten(),
+                    errors = errors.toMap(),
+                )
+            }
+            send(snapshot)
+        }
+
+        coroutineScope {
+            if (shouldQueryCatalog) {
+                launch {
+                    when (val cRes = catalogSource!!.searchCatalog(trimmedQuery, limit = 15)) {
+                        is FsxResult.Success -> stateMutex.withLock { catalogTracks = cRes.data }
+                        is FsxResult.Error -> stateMutex.withLock { errors[ProviderType.ITUNES_CATALOG] = cRes }
+                        is FsxResult.Loading -> Unit
+                    }
+                    emitSnapshot()
+                }
+            }
+
+            if (shouldQueryExtractor) {
+                launch {
+                    when (val eRes = extractionAdapter.searchPermittedMedia(trimmedQuery, limit = 6)) {
+                        is FsxResult.Success -> stateMutex.withLock {
+                            extractedTracks = eRes.data.filter {
+                                it.resolutionState != TrackResolutionState.UNAVAILABLE &&
+                                    (it.canDownload || it.canStream || !it.extractorTargetUrl.isNullOrBlank()) &&
+                                    !it.isPreviewOnly
+                            }
+                        }
+                        is FsxResult.Error -> stateMutex.withLock { errors[ProviderType.EXTRACTOR] = eRes }
+                        is FsxResult.Loading -> Unit
+                    }
+                    emitSnapshot()
+                }
+            }
+
+            searchDownloadableProviders.forEach { provider ->
+                launch {
+                    when (val r = provider.search(trimmedQuery, limit = 12)) {
+                        is FsxResult.Success -> {
+                            registry.reportSuccess(provider.providerType)
+                            stateMutex.withLock {
+                                r.data.warningMessage?.takeIf { it.isNotBlank() }?.let { warn ->
+                                    errors[provider.providerType] = FsxResult.Error(warn, code = ErrorCode.RATE_LIMITED)
+                                }
+                                downloadableByProvider[provider.providerType] =
+                                    r.data.tracks.filter { it.canDownload && !it.isPreviewOnly }
+                            }
+                        }
+                        is FsxResult.Error -> {
+                            registry.reportFailure(provider.providerType, r.code, r.message, r.retryAfterSeconds)
+                            stateMutex.withLock { errors[provider.providerType] = r }
+                        }
+                        is FsxResult.Loading -> Unit
+                    }
+                    emitSnapshot()
+                }
+            }
+        }
+    }
+
+    private fun effectiveProviderFilter(
+        mode: FsxEngineMode,
+        providerFilter: List<ProviderType>,
+    ): List<ProviderType> = when {
+        providerFilter.isNotEmpty() -> providerFilter
+        mode == FsxEngineMode.ARCHIVE_ORG_ONLY -> listOf(ProviderType.ARCHIVE_ORG)
+        mode == FsxEngineMode.DIRECT_URL_ONLY -> listOf(ProviderType.DIRECT_URL)
+        else -> emptyList()
     }
 
     private suspend fun resolveDirectAudio(
@@ -315,6 +443,7 @@ class FsxPrecisionMusicEngine(
         parsedInput: ParsedUserInput,
         mode: FsxEngineMode,
         providerFilter: List<ProviderType>,
+        includeExtractor: Boolean = true,
     ): CompositeSearchResults = coroutineScope {
         val errors = mutableMapOf<ProviderType, FsxResult.Error>()
         val searchDownloadableProviders = registry.resolveSearchProviders(providerFilter)
@@ -325,10 +454,11 @@ class FsxPrecisionMusicEngine(
             mode != FsxEngineMode.DIRECT_URL_ONLY &&
             providerFilter.isEmpty()
 
-        val shouldQueryExtractor = mode != FsxEngineMode.ARCHIVE_ORG_ONLY &&
+        val shouldQueryExtractor = includeExtractor &&
+            mode != FsxEngineMode.ARCHIVE_ORG_ONLY &&
             mode != FsxEngineMode.DIRECT_URL_ONLY &&
             (providerFilter.isEmpty() || ProviderType.EXTRACTOR in providerFilter) &&
-            extractionAdapter.capabilityStatus() is ExtractionCapabilityStatus.Available
+            isExtractionAttemptable()
 
         val catalogDeferred = if (shouldQueryCatalog) {
             async { catalogSource!!.searchCatalog(rawQuery, limit = 15) }
@@ -352,7 +482,11 @@ class FsxPrecisionMusicEngine(
         }
 
         val extractedTracks = when (val eRes = extractorDeferred?.await()) {
-            is FsxResult.Success -> eRes.data.filter { it.canDownload && !it.isPreviewOnly }
+            is FsxResult.Success -> eRes.data.filter {
+                it.resolutionState != TrackResolutionState.UNAVAILABLE &&
+                    (it.canDownload || it.canStream || !it.extractorTargetUrl.isNullOrBlank()) &&
+                    !it.isPreviewOnly
+            }
             is FsxResult.Error -> {
                 errors[ProviderType.EXTRACTOR] = eRes
                 emptyList()
@@ -378,7 +512,24 @@ class FsxPrecisionMusicEngine(
             }
         }.flatten()
 
-        // Evaluate catalog + downloadable tracks against structured query intent
+        mergePrecisionDiscoveryResults(
+            rawQuery = rawQuery,
+            parsedInput = parsedInput,
+            catalogTracks = catalogTracks,
+            extractedTracks = extractedTracks,
+            downloadableTracks = downloadableResults,
+            errors = errors,
+        )
+    }
+
+    private fun mergePrecisionDiscoveryResults(
+        rawQuery: String,
+        parsedInput: ParsedUserInput,
+        catalogTracks: List<RemoteTrack>,
+        extractedTracks: List<RemoteTrack>,
+        downloadableTracks: List<RemoteTrack>,
+        errors: Map<ProviderType, FsxResult.Error>,
+    ): CompositeSearchResults {
         val matchQuery = TrackQuery(
             title = parsedInput.titleHint ?: rawQuery,
             artist = parsedInput.artistHint.orEmpty(),
@@ -387,7 +538,6 @@ class FsxPrecisionMusicEngine(
         val matchedCatalog = if (parsedInput.titleHint != null && parsedInput.artistHint != null) {
             TrackMatcher.rankAndFilter(matchQuery, catalogTracks, includeUncertain = true, weights = matchWeights)
         } else {
-            // Preserve catalog relevance order while labeling version metadata cleanly
             catalogTracks.map { cand ->
                 val norm = TrackMatcher.normalizeTrackTitle(cand.title)
                 val confidence = computeQueryRelevanceConfidence(rawQuery, cand)
@@ -405,23 +555,29 @@ class FsxPrecisionMusicEngine(
             }
         }
 
-        val allDownloadableResults = downloadableResults + extractedTracks
-        val verifiedDownloadables = allDownloadableResults.filter { dl ->
-            val topCatalog = matchedCatalog.firstOrNull()?.candidate
+        val allDownloadableResults = downloadableTracks + extractedTracks
+        val uncertainMatches = mutableListOf<TrackMatchResult>()
+        val verifiedDownloadables = allDownloadableResults.mapNotNull { dl ->
             if (dl.provider == ProviderType.EXTRACTOR) {
-                val qNorm = parsedInput.titleHint ?: rawQuery
-                val tQuery = TrackQuery(
-                    title = qNorm,
-                    artist = parsedInput.artistHint.orEmpty(),
-                    durationMs = topCatalog?.duration,
-                )
-                val evaluated = TrackMatcher.evaluate(tQuery, dl, matchWeights)
-                evaluated.confidence != MatchConfidence.REJECTED
-            } else if (topCatalog == null || parsedInput.titleHint != null) {
-                true
+                // Match extractor search hits against the user's parsed intent without imposing
+                // an unrelated first catalog item's duration as a synthetic duration filter.
+                val evaluated = TrackMatcher.evaluate(matchQuery, dl, matchWeights)
+                when (evaluated.confidence) {
+                    MatchConfidence.REJECTED -> null
+                    MatchConfidence.CANDIDATE_UNCERTAIN, MatchConfidence.LOW -> {
+                        if (parsedInput.titleHint != null && parsedInput.artistHint != null) {
+                            uncertainMatches += evaluated
+                            null
+                        } else {
+                            dl.copy(matchConfidence = evaluated.confidence)
+                        }
+                    }
+                    else -> dl.copy(matchConfidence = evaluated.confidence)
+                }
+            } else if (dl.title.normalizeForSearch().isNotBlank()) {
+                dl
             } else {
-                // Keep directly matching open-access songs even if catalog top track differs
-                dl.title.normalizeForSearch().isNotBlank()
+                null
             }
         }.map { dl ->
             enrichTrackFromCatalogList(dl, matchedCatalog.map { it.candidate })
@@ -430,24 +586,20 @@ class FsxPrecisionMusicEngine(
         val catalogFallbacks = matchedCatalog.map { it.candidate }.filter { cat ->
             val fCat = TrackMatcher.foldForComparison(cat.title.normalizeForSearch())
             verifiedDownloadables.none { dl ->
-                TrackMatcher.foldForComparison(dl.title.normalizeForSearch()) == fCat
+                dl.canDownload && TrackMatcher.foldForComparison(dl.title.normalizeForSearch()) == fCat
             }
         }
 
         val mergedList = deduplicateTracks(verifiedDownloadables + catalogFallbacks)
         val rankedTracks = rankTracks(rawQuery, mergedList)
-        val uncertainMatches = if (parsedInput.titleHint != null && parsedInput.artistHint != null) {
-            TrackMatcher.rankAndFilter(matchQuery, allDownloadableResults, includeUncertain = true, weights = matchWeights)
-                .filter { it.confidence == MatchConfidence.CANDIDATE_UNCERTAIN || it.confidence == MatchConfidence.LOW }
-        } else emptyList()
 
         val finalError = if (rankedTracks.isEmpty() && uncertainMatches.isEmpty() && errors.isNotEmpty() && catalogTracks.isEmpty()) {
             errors.values.firstOrNull()
         } else null
 
-        CompositeSearchResults(
+        return CompositeSearchResults(
             tracks = rankedTracks,
-            uncertainTracks = uncertainMatches,
+            uncertainTracks = uncertainMatches.distinctBy { "${it.candidate.provider}:${it.candidate.id}" },
             byProvider = rankedTracks.groupBy { it.provider },
             providerErrors = errors,
             queryError = finalError,
@@ -557,9 +709,13 @@ class FsxPrecisionMusicEngine(
             }
         }
 
-        if (extractionAdapter.capabilityStatus() is ExtractionCapabilityStatus.Available) {
+        if (isExtractionAttemptable()) {
             when (val extRes = extractionAdapter.resolvePermittedTrack(canonical)) {
-                is FsxResult.Success -> rawCandidates += extRes.data.filter { it.canDownload && !it.isPreviewOnly }
+                is FsxResult.Success -> rawCandidates += extRes.data.filter {
+                    it.resolutionState != TrackResolutionState.UNAVAILABLE &&
+                        (it.canDownload || it.canStream || !it.extractorTargetUrl.isNullOrBlank()) &&
+                        !it.isPreviewOnly
+                }
                 is FsxResult.Error -> errors[ProviderType.EXTRACTOR] = extRes
                 is FsxResult.Loading -> Unit
             }
@@ -592,6 +748,67 @@ class FsxPrecisionMusicEngine(
                 it.confidence == MatchConfidence.LOW
         }
         return CandidateSearchOutput(verified, uncertain, errors)
+    }
+
+    /**
+     * Inspects an uninspected extractor candidate URL to obtain verified format, duration,
+     * stream/download eligibility, and provenance-preserving catalog metadata.
+     */
+    suspend fun inspectExtractorCandidate(
+        track: RemoteTrack,
+        catalogReference: RemoteTrack? = null,
+    ): FsxResult<RemoteTrack> {
+        val targetUrl = track.extractorTargetUrl?.takeIf { it.isNotBlank() }
+            ?: track.streamUrl?.takeIf { it.isNotBlank() }
+            ?: return FsxResult.Error(
+                message = "No inspectable source URL on '${track.title}'.",
+                code = ErrorCode.NO_AUDIO_AVAILABLE,
+            )
+        return when (val res = extractionAdapter.resolveMediaUrl(targetUrl)) {
+            is FsxResult.Error -> res
+            is FsxResult.Loading -> FsxResult.Error("Inspection still in progress", code = ErrorCode.UNKNOWN)
+            is FsxResult.Success -> {
+                val inspected = res.data.copy(
+                    extractorTargetUrl = res.data.extractorTargetUrl ?: targetUrl,
+                    sourcePlatform = res.data.sourcePlatform ?: track.sourcePlatform,
+                )
+                val reference = catalogReference ?: track.takeIf { it.itunesTrackId != null || it.spotifyTrackId != null }
+                val merged = if (reference != null) {
+                    val q = TrackQuery(
+                        title = reference.title,
+                        artist = reference.artist,
+                        album = reference.album,
+                        durationMs = reference.duration,
+                        releaseYear = reference.year,
+                        isrc = reference.isrc,
+                        spotifyTrackId = reference.spotifyTrackId,
+                        itunesTrackId = reference.itunesTrackId,
+                    )
+                    val eval = TrackMatcher.evaluate(q, inspected, matchWeights)
+                    inspected.copy(
+                        title = reference.title.ifBlank { inspected.title },
+                        artist = reference.artist.ifBlank { inspected.artist },
+                        album = reference.album ?: inspected.album,
+                        albumArtist = reference.albumArtist ?: inspected.albumArtist,
+                        artworkUrl = reference.artworkUrl ?: inspected.artworkUrl,
+                        duration = inspected.duration ?: reference.duration,
+                        year = reference.year ?: inspected.year,
+                        releaseDate = reference.releaseDate ?: inspected.releaseDate,
+                        genre = reference.genre ?: inspected.genre,
+                        isrc = reference.isrc ?: inspected.isrc,
+                        trackNumber = reference.trackNumber ?: inspected.trackNumber,
+                        discNumber = reference.discNumber ?: inspected.discNumber,
+                        spotifyTrackId = reference.spotifyTrackId ?: inspected.spotifyTrackId,
+                        itunesTrackId = reference.itunesTrackId ?: inspected.itunesTrackId,
+                        matchConfidence = eval.confidence,
+                        metadataSource = inspected.metadataSource ?: "verified_extraction",
+                    )
+                } else {
+                    enrichFromCatalogSafely(inspected)
+                }
+                FsxResult.Success(merged)
+            }
+        }
     }
 
     suspend fun findDownloadAlternatives(track: RemoteTrack): List<TrackMatchResult> {
@@ -741,21 +958,35 @@ class FsxPrecisionMusicEngine(
         return result
     }
 
+    private fun isExtractionAttemptable(): Boolean =
+        extractionAdapter.capabilityStatus() is ExtractionCapabilityStatus.Available &&
+            extractionAdapter.runtimeDiagnostics().initState.canAttemptExtraction
+
     private fun rankTracks(query: String, tracks: List<RemoteTrack>): List<RemoteTrack> {
         val fq = TrackMatcher.foldForComparison(query.normalizeForSearch())
         val qTokens = fq.split(' ').filter { it.isNotBlank() }.toSet()
         return tracks.sortedWith(
-            compareByDescending<RemoteTrack> { it.canDownload }
-                .thenByDescending {
-                    val ft = TrackMatcher.foldForComparison(it.title.normalizeForSearch())
-                    val fa = TrackMatcher.foldForComparison(it.artist.normalizeForSearch())
+            compareByDescending<RemoteTrack> { track ->
+                val ft = TrackMatcher.foldForComparison(track.title.normalizeForSearch())
+                val fa = TrackMatcher.foldForComparison(track.artist.normalizeForSearch())
+                when {
+                    ft == fq -> 3
+                    ft.startsWith(fq) || (qTokens.isNotEmpty() && qTokens.all { tok -> ft.contains(tok) || fa.contains(tok) }) -> 2
+                    qTokens.isNotEmpty() && qTokens.any { tok -> ft.contains(tok) || fa.contains(tok) } -> 1
+                    else -> 0
+                }
+            }
+                .thenByDescending { track ->
                     when {
-                        ft == fq -> 1.0f
-                        ft.startsWith(fq) -> 0.88f
-                        qTokens.isNotEmpty() && qTokens.all { tok -> ft.contains(tok) || fa.contains(tok) } -> 0.78f
-                        else -> it.score
+                        track.resolutionState == TrackResolutionState.UNAVAILABLE -> 0
+                        track.canDownload && !track.isPreviewOnly -> 4
+                        track.resolutionState == TrackResolutionState.UNINSPECTED_CANDIDATE -> 3
+                        track.provider == ProviderType.ITUNES_CATALOG ||
+                            track.provider == ProviderType.SPOTIFY -> 2
+                        else -> 1
                     }
                 }
+                .thenByDescending { computeQueryRelevanceScore(query, it) }
                 .thenByDescending { !it.artworkUrl.isNullOrBlank() }
         )
     }

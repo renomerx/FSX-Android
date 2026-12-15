@@ -326,4 +326,67 @@ class DiscoverySearchInputTest {
         assertThat(vm.rawQuery.value).isEmpty()
         assertThat(vm.uiState.value.programTextEvent?.text).isEmpty()
     }
+
+    @Test
+    fun `canonical detail resolution is isolated from subsequent discovery typing and supports cancel and retry`() = runTest(testDispatcher) {
+        var failFirst = true
+        val vm = buildViewModel { q ->
+            delay(100)
+            if (failFirst) {
+                failFirst = false
+                FsxResult.Error("Temporary outage", code = dev.renomerx.fsx.core.common.result.ErrorCode.NETWORK_ERROR)
+            } else {
+                FsxResult.Success(
+                    listOf(
+                        RemoteTrack(
+                            id = "cat-$q",
+                            title = q,
+                            artist = "Catalog Artist",
+                            album = "Album",
+                            albumArtist = "Catalog Artist",
+                            artworkUrl = null,
+                            duration = 210_000L,
+                            year = 2024,
+                            genre = "Pop",
+                            isrc = null,
+                            externalUrl = null,
+                            provider = ProviderType.ITUNES_CATALOG,
+                            canStream = false,
+                            canDownload = false,
+                            streamUrl = null,
+                            downloadUrl = null,
+                            quality = AudioQuality.UNKNOWN,
+                            fileFormat = null,
+                            attribution = "Catalog",
+                            resolutionState = dev.renomerx.fsx.core.provider.TrackResolutionState.IDENTIFIED_METADATA_ONLY,
+                        )
+                    )
+                )
+            }
+        }
+
+        // First search errors cleanly -> Retry recovers
+        vm.submitExplicitSearch("Cheques by Shubh")
+        advanceUntilIdle()
+        assertThat(vm.uiState.value.error).contains("Temporary")
+        assertThat(vm.uiState.value.extractionStage).isEqualTo(ExtractionStage.FAILED)
+
+        vm.retryLastSearch()
+        advanceUntilIdle()
+        assertThat(vm.uiState.value.error).isNull()
+        assertThat(vm.uiState.value.remoteResults.firstOrNull()?.title).isEqualTo("Cheques by Shubh")
+
+        // Opening track details launches dedicated lifecycle; typing new query does NOT clear or cancel details
+        val target = vm.uiState.value.remoteResults.first()
+        vm.openTrackDetails(target)
+        advanceTimeBy(20)
+        vm.onRawQueryChange("Kalyani")
+        advanceTimeBy(100)
+        assertThat(vm.uiState.value.trackDetails?.track?.id).isEqualTo(target.id)
+
+        // Explicit cancel resets searching/stage cleanly
+        vm.cancelActiveSearchOrResolution()
+        assertThat(vm.uiState.value.isSearching).isFalse()
+        assertThat(vm.uiState.value.extractionStage).isEqualTo(ExtractionStage.IDLE)
+    }
 }

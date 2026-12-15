@@ -6,6 +6,7 @@ package dev.renomerx.fsx.core.provider
 
 enum class TrackResolutionState {
     IDENTIFIED_METADATA_ONLY,
+    UNINSPECTED_CANDIDATE,
     STREAM_READY,
     DOWNLOAD_READY,
     NEEDS_USER_SELECTION,
@@ -67,6 +68,8 @@ data class RemoteTrack(
     val supportsOnlinePlayback: Boolean = canStream && !isPreviewOnly,
     val extractorTargetUrl: String? = null,
     val preferredFormatId: String? = null,
+    val uploaderName: String? = null,
+    val metadataSource: String? = null,
 )
 
 /**

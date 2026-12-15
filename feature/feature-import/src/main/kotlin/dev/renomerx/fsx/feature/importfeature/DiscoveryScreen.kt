@@ -99,6 +99,7 @@ import dev.renomerx.fsx.core.provider.MatchConfidence
 import dev.renomerx.fsx.core.provider.ProviderType
 import dev.renomerx.fsx.core.provider.RemoteTrack
 import dev.renomerx.fsx.core.provider.TrackMatchResult
+import dev.renomerx.fsx.core.provider.TrackResolutionState
 import dev.renomerx.fsx.core.ui.artwork.ArtworkUtils
 import dev.renomerx.fsx.core.ui.theme.FsxColors
 
@@ -215,6 +216,11 @@ fun DiscoveryScreen(
                             .weight(1f)
                             .padding(start = 8.dp),
                     )
+                    if (isErrorBanner) {
+                        TextButton(onClick = viewModel::retryLastSearch) {
+                            Text("Retry", color = FsxColors.EmeraldAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                     IconButton(onClick = viewModel::clearError, modifier = Modifier.size(32.dp)) {
                         Icon(
                             Icons.Filled.Clear,
@@ -222,6 +228,35 @@ fun DiscoveryScreen(
                             tint = if (isErrorBanner) FsxColors.Error else FsxColors.TextTertiary,
                         )
                     }
+                }
+            }
+        }
+
+        if (uiState.extractionStage != ExtractionStage.IDLE && uiState.extractionStage != ExtractionStage.FAILED) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(13.dp),
+                        color = FsxColors.EmeraldAccent,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        uiState.extractionStage.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = FsxColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextButton(onClick = viewModel::cancelActiveSearchOrResolution) {
+                    Text("Cancel", color = FsxColors.Warning, fontSize = 11.sp)
                 }
             }
         }
@@ -356,6 +391,8 @@ fun DiscoveryScreen(
                     viewModel.closeTrackDetails()
                     onOpenDownloads()
                 },
+                onRetryInspection = viewModel::retryTrackInspection,
+                onCancelResolution = viewModel::cancelActiveSearchOrResolution,
             )
         }
     }
@@ -700,15 +737,21 @@ private fun RemoteTrackRow(
                 ProviderBadge(track.provider, track.sourcePlatform)
                 if (localSong != null) {
                     CapabilityBadge("SAVED OFFLINE", FsxColors.EmeraldBright)
-                } else if (track.canDownload) {
+                } else if (track.resolutionState == TrackResolutionState.UNAVAILABLE ||
+                    track.resolutionState == TrackResolutionState.RUNTIME_UNAVAILABLE
+                ) {
+                    CapabilityBadge("UNAVAILABLE", FsxColors.Error)
+                } else if (track.canDownload && !track.isPreviewOnly) {
                     CapabilityBadge(
-                        track.streamFormatLabel ?: track.fileFormat?.uppercase() ?: "AUDIO",
+                        track.streamFormatLabel ?: track.fileFormat?.uppercase() ?: "VERIFIED AUDIO",
                         FsxColors.EmeraldAccent,
                     )
+                } else if (track.resolutionState == TrackResolutionState.UNINSPECTED_CANDIDATE) {
+                    CapabilityBadge("UNINSPECTED", FsxColors.Warning)
                 } else if (track.supportsOnlinePlayback || track.canStream) {
                     CapabilityBadge("STREAM", Color(0xFF64B5F6))
                 } else {
-                    CapabilityBadge("METADATA", FsxColors.TextTertiary)
+                    CapabilityBadge("CATALOG ONLY", FsxColors.TextTertiary)
                 }
                 if (track.recordingVersion != null && track.recordingVersion != "Original") {
                     CapabilityBadge(track.recordingVersion!!.uppercase(), Color(0xFF90CAF9))
@@ -792,6 +835,8 @@ private fun TrackDetailsSheetContent(
     onOpenSettings: () -> Unit,
     onOpenExternal: (String) -> Unit,
     onOpenDownloads: () -> Unit,
+    onRetryInspection: () -> Unit = {},
+    onCancelResolution: () -> Unit = {},
 ) {
     val track = details.track
     var customAudioUrl by remember { mutableStateOf("") }
@@ -1019,46 +1064,69 @@ private fun TrackDetailsSheetContent(
                 }
             }
 
-            if (details.isLoadingAlternatives) {
+            if (details.isInspectingCandidate || details.isLoadingAlternatives) {
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .padding(vertical = 12.dp),
                     horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), color = FsxColors.EmeraldAccent, strokeWidth = 2.dp)
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        if (details.isInspectingCandidate) "Resolving media streams…" else "Searching supported sources…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.TextSecondary,
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    TextButton(onClick = onCancelResolution) {
+                        Text("Cancel", color = FsxColors.Warning, fontSize = 12.sp)
+                    }
                 }
-            } else if (details.alternativeCandidates.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                HorizontalDivider(color = FsxColors.Divider)
-                Spacer(Modifier.height(8.dp))
-                Text("Permitted Download Candidates", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                details.alternativeCandidates.take(4).forEach { match ->
+            } else {
+                details.inspectionError?.let {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.End,
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(match.candidate.title, color = Color.White, style = MaterialTheme.typography.bodySmall, maxLines = 1)
-                            Text(
-                                "${match.candidate.sourcePlatform ?: match.candidate.provider.name} • ${match.candidate.artist} • ${match.confidence.name}",
-                                color = FsxColors.TextTertiary,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
+                        OutlinedButton(onClick = onRetryInspection) {
+                            Text("Retry Inspection", color = FsxColors.EmeraldAccent, fontSize = 12.sp)
                         }
-                        IconButton(onClick = { onPlayAlternative(match.candidate) }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Filled.PlayArrow, "Play Online", tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
-                        Button(
-                            onClick = { onDownloadAlternative(match.candidate) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = FsxColors.EmeraldAccent,
-                                contentColor = FsxColors.Black,
-                            ),
+                    }
+                }
+                if (details.alternativeCandidates.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = FsxColors.Divider)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Permitted Download Candidates", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    details.alternativeCandidates.take(4).forEach { match ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("Download", fontSize = 12.sp)
+                            Column(Modifier.weight(1f)) {
+                                Text(match.candidate.title, color = Color.White, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                                Text(
+                                    "${match.candidate.sourcePlatform ?: match.candidate.provider.name} • ${match.candidate.artist} • ${match.confidence.name}",
+                                    color = FsxColors.TextTertiary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            IconButton(onClick = { onPlayAlternative(match.candidate) }, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Filled.PlayArrow, "Play Online", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            Button(
+                                onClick = { onDownloadAlternative(match.candidate) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = FsxColors.EmeraldAccent,
+                                    contentColor = FsxColors.Black,
+                                ),
+                            ) {
+                                Text("Download", fontSize = 12.sp)
+                            }
                         }
                     }
                 }

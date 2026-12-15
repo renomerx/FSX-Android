@@ -237,6 +237,7 @@ class FsxPlaybackService : MediaSessionService() {
                 ) {
                     val resumePos = player.currentPosition.coerceAtLeast(0L)
                     val idx = player.currentMediaItemIndex.coerceAtLeast(0)
+                    playbackCacheManager.evictKey(cacheKey)
                     Timber.i("Remote playback stream may have expired for ${currentSong.title}; re-resolving fresh URL at pos=$resumePos")
                     resolveAndPlayRemoteSong(
                         song = currentSong.copy(contentUri = ""),
@@ -782,6 +783,7 @@ class FsxPlaybackService : MediaSessionService() {
                 when (resolvedRes) {
                     is FsxResult.Success -> {
                         val stream = resolvedRes.data
+                        playbackCacheManager.registerStreamHeaders(stream.streamUrl, stream.httpHeaders)
                         val updatedSong = song.copy(
                             contentUri = stream.streamUrl,
                             remoteMimeType = stream.mimeType ?: song.remoteMimeType,

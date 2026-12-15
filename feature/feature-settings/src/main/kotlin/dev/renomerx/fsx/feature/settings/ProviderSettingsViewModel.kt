@@ -368,8 +368,30 @@ class ProviderSettingsViewModel @Inject constructor(
                 it.copy(
                     isUpdatingRuntime = false,
                     runtimeDiagnostics = rt,
-                    statusBanner = if (rt.initState == RuntimeInitState.READY) rt.statusMessage else null,
-                    errorBanner = if (rt.initState != RuntimeInitState.READY) rt.statusMessage else null,
+                    statusBanner = if (rt.initState.canAttemptExtraction) rt.statusMessage else null,
+                    errorBanner = if (!rt.initState.canAttemptExtraction) rt.statusMessage else null,
+                )
+            }
+        }
+    }
+
+    fun runRuntimeDiagnostics(includeNetworkProbe: Boolean = true) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingRuntime = true, statusBanner = null, errorBanner = null) }
+            val rt = withContext(Dispatchers.IO) {
+                extractionAdapter.runDiagnostics(includeNetworkProbe = includeNetworkProbe)
+            }
+            refreshProvidersAndStorage()
+            _uiState.update {
+                it.copy(
+                    isUpdatingRuntime = false,
+                    runtimeDiagnostics = rt,
+                    statusBanner = if (rt.healthState == dev.renomerx.fsx.core.provider.RuntimeHealthState.OPERATIONAL) {
+                        rt.statusMessage
+                    } else null,
+                    errorBanner = if (rt.healthState == dev.renomerx.fsx.core.provider.RuntimeHealthState.FAILED ||
+                        rt.healthState == dev.renomerx.fsx.core.provider.RuntimeHealthState.DEGRADED
+                    ) rt.statusMessage else null,
                 )
             }
         }
@@ -388,6 +410,29 @@ class ProviderSettingsViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    fun rollbackExtractionRuntime() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingRuntime = true, statusBanner = null, errorBanner = null) }
+            val res = withContext(Dispatchers.IO) { extractionAdapter.rollbackRuntime() }
+            refreshProvidersAndStorage()
+            _uiState.update {
+                when (res) {
+                    is FsxResult.Success -> it.copy(isUpdatingRuntime = false, statusBanner = res.data, errorBanner = null)
+                    is FsxResult.Error -> it.copy(isUpdatingRuntime = false, errorBanner = res.userMessage())
+                    is FsxResult.Loading -> it.copy(isUpdatingRuntime = false)
+                }
+            }
+        }
+    }
+
+    fun exportSanitizedDiagnosticsReport(): String {
+        val report = extractionAdapter.exportSanitizedDiagnosticsReport()
+        _uiState.update {
+            it.copy(statusBanner = "Sanitized diagnostics report copied to clipboard.", errorBanner = null)
+        }
+        return report
     }
 
     fun dismissBanners() {

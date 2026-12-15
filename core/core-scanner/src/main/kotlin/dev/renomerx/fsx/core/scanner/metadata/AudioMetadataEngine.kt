@@ -224,16 +224,40 @@ object AudioMetadataEngine {
         var bitrateKbps: Int? = null
         var durationMs: Long? = null
         var hasAudioTrack = false
-        var mimeType = "audio/mpeg"
+        var hasVideoTrack = false
+        var containerMimeType = AudioFormatValidator.extensionToMime(ext)
+        var audioCodec = ext
 
         try {
             extractor.setDataSource(file.absolutePath)
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("audio/")) {
+                if (mime.startsWith("video/")) {
+                    hasVideoTrack = true
+                    continue
+                }
+                if (mime.startsWith("audio/") && !hasAudioTrack) {
                     hasAudioTrack = true
-                    mimeType = mime
+                    audioCodec = when (mime.lowercase()) {
+                        "audio/mp4a-latm" -> "aac"
+                        "audio/mpeg" -> "mp3"
+                        "audio/opus" -> "opus"
+                        "audio/vorbis" -> "vorbis"
+                        "audio/flac" -> "flac"
+                        "audio/raw" -> "pcm"
+                        else -> mime.substringAfter('/').ifBlank { ext }
+                    }
+                    if (containerMimeType.isBlank()) {
+                        containerMimeType = when (ext.lowercase()) {
+                            "m4a", "mp4", "aac" -> "audio/mp4"
+                            "opus" -> "audio/opus"
+                            "ogg" -> "audio/ogg"
+                            "flac" -> "audio/flac"
+                            "wav" -> "audio/wav"
+                            else -> "audio/mpeg"
+                        }
+                    }
                     if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                         sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                     }
@@ -246,7 +270,6 @@ object AudioMetadataEngine {
                     if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
                         durationMs = fmt.getLong(MediaFormat.KEY_DURATION) / 1000L
                     }
-                    break
                 }
             }
         } finally {
@@ -270,10 +293,13 @@ object AudioMetadataEngine {
             }
         }
 
+        val normalizedContainer = if (ext.equals("mp4", true) && hasAudioTrack && !hasVideoTrack) "m4a" else ext
+        val effectiveContainerMime = if (normalizedContainer == "m4a") "audio/mp4" else containerMimeType
+
         return AudioTechnicalInfo(
-            containerFormat = ext,
-            mimeType = mimeType,
-            codec = ext,
+            containerFormat = normalizedContainer,
+            mimeType = effectiveContainerMime,
+            codec = audioCodec,
             bitrateKbps = bitrateKbps,
             sampleRateHz = sampleRate,
             channelCount = channels,

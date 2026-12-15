@@ -58,11 +58,12 @@ data class TrackMatchResult(
  * - Rejects 30-second preview clips when matching full-length tracks.
  * - Isolates remixes, live recordings, covers, karaoke/instrumentals, and sped-up/slowed edits
  *   from original studio recordings unless explicitly requested.
+ * - Never treats an unverified uploader/channel name alone as authoritative artist proof.
  */
 object TrackMatcher {
 
     private enum class VersionMarker(val pattern: Regex, val label: String, val hardMismatch: Boolean) {
-        REMIX(Regex("\\b(remix|rework|bootleg|edit|vip|club mix|dub|mashup|lofi)\\b", RegexOption.IGNORE_CASE), "remix", true),
+        REMIX(Regex("\\b(remix|rework|bootleg|edit|vip|club mix|dub|mashup|lofi|lo-fi)\\b", RegexOption.IGNORE_CASE), "remix", true),
         LIVE(Regex("\\b(live|concert|unplugged|session|tour)\\b", RegexOption.IGNORE_CASE), "live", true),
         COVER(Regex("\\b(cover|tribute|in the style of)\\b", RegexOption.IGNORE_CASE), "cover", true),
         ACOUSTIC(Regex("\\b(acoustic|piano version|stripped)\\b", RegexOption.IGNORE_CASE), "acoustic", true),
@@ -73,7 +74,7 @@ object TrackMatcher {
     }
 
     private val VIDEO_NOISE_REGEX = Regex(
-        "\\s*[\\[(](official\\s*(audio|video|music video|lyric video|visualizer)?|hd|hq|4k|lyrics?|audio|full\\s*song|video\\s*song)[)\\]]",
+        "\\s*[\\[(](official\\s*(audio|video|music video|lyric video|visualizer)?|hd|hq|4k|lyrics?|audio|full\\s*song|video\\s*song|mv)[)\\]]",
         RegexOption.IGNORE_CASE,
     )
     private val FEAT_SEGMENT_REGEX = Regex("\\s*[\\[(]?(feat\\.?|ft\\.?|featuring)\\s+[^\\])]+([)\\]]|$)", RegexOption.IGNORE_CASE)
@@ -88,6 +89,9 @@ object TrackMatcher {
         "तुम" to "tum", "ही" to "hi", "हो" to "ho",
         "अरिजीत" to "arijit", "सिंह" to "singh",
         "केसरिया" to "kesariya", "आशिकी" to "aashiqui",
+        "शुभ" to "shubh", "कल्याणी" to "kalyani",
+        "रूपोश" to "ruposh", "রুপোশ" to "ruposh",
+        "কল্যাণী" to "kalyani",
         "দিল" to "dil", "তুমি" to "tumi",
     )
 
@@ -247,29 +251,58 @@ object TrackMatcher {
         val qTitle = normalizeTrackTitle(query.title)
         val cTitle = normalizeTrackTitle(candidate.title)
         val qArtists = normalizeArtistCredits(query.artist)
-        val cArtists = normalizeArtistCredits(candidate.artist)
+        val candArtistPool = buildString {
+            append(candidate.artist)
+            if (candidate.contributingArtists.isNotEmpty()) {
+                append(", ")
+                append(candidate.contributingArtists.joinToString(", "))
+            }
+        }
+        val cArtists = normalizeArtistCredits(candArtistPool)
+        val isUploaderOnlyArtist = candidate.metadataSource == "uploader_channel"
 
-        val titleSimilarity = maxOf(
+        // Handle combined titles like "Artist - Song Title" on media platforms
+        val titleSimDirect = maxOf(
             tokenJaccard(qTitle.core, cTitle.core),
             tokenJaccard(qTitle.foldedCore, cTitle.foldedCore),
         )
-        val artistSimilarity = if (qArtists.isEmpty()) 0.85f else artistOverlap(qArtists, cArtists)
+        val titleContainsQuery = qTitle.foldedCore.length >= 3 &&
+            cTitle.foldedCore.contains(qTitle.foldedCore) &&
+            qArtists.flatten().any { qa -> cTitle.foldedCore.contains(qa) || candArtistPool.lowercase().contains(qa) }
+        val titleSimilarity = if (titleContainsQuery) maxOf(titleSimDirect, 0.85f) else titleSimDirect
+
+        val rawArtistSim = if (qArtists.isEmpty()) 0.85f else artistOverlap(qArtists, cArtists)
+        val artistMentionedInTitle = qArtists.isNotEmpty() && qArtists.any { group ->
+            group.any { tok -> tok.length >= 3 && cTitle.foldedCore.contains(tok) }
+        }
+        val effectiveArtistSim = when {
+            qArtists.isEmpty() -> 0.85f
+            rawArtistSim > 0f -> if (isUploaderOnlyArtist) rawArtistSim * 0.85f else rawArtistSim
+            artistMentionedInTitle -> 0.72f
+            isUploaderOnlyArtist -> 0.35f // Channel/uploader differs from artist (e.g., record label channel) — treat as uncertain, never auto-confirm or auto-reject
+            else -> 0f
+        }
 
         var activeWeightSum = weights.titleWeight + weights.artistWeight
-        var weightedScore = (titleSimilarity * weights.titleWeight) + (artistSimilarity * weights.artistWeight)
-        reasons += "Title=${"%.2f".format(titleSimilarity)}, Artist=${"%.2f".format(artistSimilarity)}"
+        var weightedScore = (titleSimilarity * weights.titleWeight) + (effectiveArtistSim * weights.artistWeight)
+        reasons += buildString {
+            append("Title=${"%.2f".format(titleSimilarity)}, Artist=${"%.2f".format(effectiveArtistSim)}")
+            if (isUploaderOnlyArtist) append(" (uploader-only)")
+        }
 
         // Duration scoring & mismatch guard
         var largeDurationMismatch = false
+        var closeDurationMatch = false
         if (query.durationMs != null && candidate.duration != null && query.durationMs > 0 && candidate.duration > 0) {
             activeWeightSum += weights.durationWeight
             val deltaMs = abs(query.durationMs - candidate.duration)
             when {
-                deltaMs <= 3_000L -> {
+                deltaMs <= 4_000L -> {
                     weightedScore += weights.durationWeight
+                    closeDurationMatch = true
                     reasons += "Duration Δ=${deltaMs}ms"
                 }
-                deltaMs <= 10_000L -> {
+                deltaMs <= 12_000L -> {
                     weightedScore += weights.durationWeight * 0.5f
                 }
                 deltaMs > 15_000L -> {
@@ -335,11 +368,15 @@ object TrackMatcher {
         }
 
         val clamped = normalizedScore.coerceIn(0f, 1f)
+        val uploaderOnlyNeedsConfirm = isUploaderOnlyArtist && !artistMentionedInTitle && rawArtistSim == 0f
         val confidence = when {
-            titleSimilarity < 0.35f || (artistSimilarity == 0f && qArtists.isNotEmpty()) -> MatchConfidence.REJECTED
+            titleSimilarity < 0.35f -> MatchConfidence.REJECTED
+            !isUploaderOnlyArtist && !artistMentionedInTitle && rawArtistSim == 0f && qArtists.isNotEmpty() -> MatchConfidence.REJECTED
             hardVersionMismatch && clamped < 0.7f -> MatchConfidence.REJECTED
-            hardVersionMismatch || largeDurationMismatch || explicitMismatch -> MatchConfidence.CANDIDATE_UNCERTAIN
-            clamped >= 0.85f && !softMismatch -> MatchConfidence.HIGH
+            hardVersionMismatch || largeDurationMismatch || explicitMismatch || uploaderOnlyNeedsConfirm ->
+                MatchConfidence.CANDIDATE_UNCERTAIN
+            clamped >= 0.85f && !softMismatch && (!isUploaderOnlyArtist || closeDurationMatch || artistMentionedInTitle) ->
+                MatchConfidence.HIGH
             clamped >= 0.65f -> MatchConfidence.MEDIUM
             clamped >= 0.45f -> MatchConfidence.LOW
             else -> MatchConfidence.CANDIDATE_UNCERTAIN
