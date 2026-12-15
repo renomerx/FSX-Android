@@ -46,6 +46,7 @@ jobs:
             python3 - <<'PY'
           from pathlib import Path
           import os
+          import re
           import xml.etree.ElementTree as ET
 
           def escape(value):
@@ -75,8 +76,15 @@ jobs:
                   print(f"::{level}{location_args} title={escape(title)}::{escape(message)}")
           if not found:
               log = Path(os.environ["RUNNER_TEMP"]) / "fsx-lint.log"
-              tail = "\n".join(log.read_text(errors="replace").splitlines()[-40:])
-              print(f"::error title=Gradle lint failure::{escape(tail[:5000])}")
+              all_lines = log.read_text(errors="replace").splitlines()
+              relevant = [line for line in all_lines if re.search(
+                  r"(?:^e:\s|\berror:|What went wrong|Compilation error|Unresolved reference|Type mismatch|Overload resolution ambiguity|^FAILURE:)",
+                  line,
+                  re.IGNORECASE,
+              )]
+              lines = relevant[-40:] if relevant else all_lines[-30:]
+              details = "\n".join(lines)
+              print(f"::error title=Gradle lint failure::{escape(details[:5000])}")
           PY
           fi
           exit "$lint_status"

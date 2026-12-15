@@ -45,6 +45,7 @@ jobs:
           if [ "$test_status" -ne 0 ]; then
             python3 - <<'PY'
           from pathlib import Path
+          import re
           import xml.etree.ElementTree as ET
 
           def command_escape(value):
@@ -66,7 +67,13 @@ jobs:
                       print(f"::error title=Unit test failure::{command_escape(text[:3000])}")
           if not found:
               log = Path(__import__("os").environ["RUNNER_TEMP"]) / "fsx-unit-tests.log"
-              lines = log.read_text(errors="replace").splitlines()[-30:]
+              all_lines = log.read_text(errors="replace").splitlines()
+              relevant = [line for line in all_lines if re.search(
+                  r"(?:^e:\s|\berror:|What went wrong|Compilation error|Unresolved reference|Type mismatch|Overload resolution ambiguity|^FAILURE:)",
+                  line,
+                  re.IGNORECASE,
+              )]
+              lines = relevant[-40:] if relevant else all_lines[-30:]
               print(f"::error title=Gradle unit-test failure::{command_escape(chr(10).join(lines)[:5000])}")
           PY
           fi
