@@ -585,10 +585,60 @@ object YtDlpOutputParser {
         return null
     }
 
+    /** Classifies common embedded-Python resolver failures before generic URL/network errors. */
+    fun isDnsResolutionFailure(stderr: String?): Boolean {
+        val low = stderr.orEmpty().lowercase()
+        return listOf(
+            "no address associated with hostname",
+            "temporary failure in name resolution",
+            "name or service not known",
+            "nodename nor servname provided",
+            "getaddrinfo failed",
+            "failed to resolve",
+            "unable to resolve",
+            "errno 7",
+            "gaierror",
+            "dns resolution failure",
+        ).any(low::contains)
+    }
+
+    fun isTransientNetworkFailure(message: String?): Boolean {
+        val low = message.orEmpty().lowercase()
+        return isDnsResolutionFailure(low) || "transient network connection failure" in low
+    }
+
+    fun networkFailureKind(stderr: String?): String? {
+        val low = stderr.orEmpty().lowercase()
+        return when {
+            isDnsResolutionFailure(low) -> "DNS_RESOLUTION"
+            "connection reset" in low -> "CONNECTION_RESET"
+            "connection aborted" in low -> "CONNECTION_ABORTED"
+            "certificate" in low || "ssl" in low -> "TLS_VALIDATION"
+            "network is unreachable" in low -> "NETWORK_UNREACHABLE"
+            "connection refused" in low -> "CONNECTION_REFUSED"
+            "timed out" in low || "timeout" in low -> "SOCKET_OR_OPERATION_TIMEOUT"
+            else -> null
+        }
+    }
+
+    /** Returns hostnames only (never URL paths, query strings, or credentials) found in sanitized process output. */
+    fun extractHostname(stderr: String?): String? {
+        val candidateUrls = Regex("""https?://[^\s\"'<>]+""", RegexOption.IGNORE_CASE)
+        return candidateUrls.findAll(stderr.orEmpty()).mapNotNull { match ->
+            val candidate = match.value.trimEnd(')', ']', '}', ',', ';', '.')
+            runCatching { URI(candidate).host?.lowercase()?.trimEnd('.') }.getOrNull()
+        }.firstOrNull { it.isNotBlank() }
+    }
+
     fun classifyYtDlpError(stderr: String?, exitCode: Int? = null): Pair<ErrorCode, String> {
         val msg = stderr?.trim().orEmpty()
         val low = msg.lowercase()
         return when {
+            isDnsResolutionFailure(low) ->
+                ErrorCode.NETWORK_ERROR to "Temporary DNS resolution failure; check the current network and retry."
+            "connection reset" in low || "connection aborted" in low || "temporarily unavailable" in low ->
+                ErrorCode.NETWORK_ERROR to "Transient network connection failure during media extraction."
+
             "sign in to confirm" in low || "not a bot" in low || "captcha" in low || "cookies" in low && "required" in low ->
                 ErrorCode.CHALLENGE_REQUIRED to "Source requested interactive verification or bot check."
             "429" in low || "too many requests" in low || "rate limit" in low ->

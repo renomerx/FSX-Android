@@ -132,6 +132,30 @@ class YtDlpOutputParserTest {
     }
 
     @Test
+    fun `classifies embedded Python hostname resolution failure as retryable network failure`() {
+        val stderr = """ERROR: Unable to download API page: [Errno 7] No address associated with hostname (caused by TransportError('https://api.example.net/v1/search?token=private'))"""
+        val (code, message) = YtDlpOutputParser.classifyYtDlpError(stderr, exitCode = 1)
+
+        assertThat(code).isEqualTo(ErrorCode.NETWORK_ERROR)
+        assertThat(message).contains("DNS")
+        assertThat(YtDlpOutputParser.isDnsResolutionFailure(stderr)).isTrue()
+        assertThat(YtDlpOutputParser.networkFailureKind(stderr)).isEqualTo("DNS_RESOLUTION")
+        assertThat(YtDlpOutputParser.isTransientNetworkFailure(message)).isTrue()
+        assertThat(YtDlpOutputParser.extractHostname(stderr)).isEqualTo("api.example.net")
+        assertThat(YtDlpOutputParser.isTransientNetworkFailure("TLS certificate validation failed")).isFalse()
+        assertThat(ManagedSubprocessRunner.sanitizeForLogs(stderr)).doesNotContain("private")
+    }
+
+    @Test
+    fun `extracts only hostname from process URL and ignores malformed host fragments`() {
+        assertThat(YtDlpOutputParser.extractHostname("Could not resolve https://cdn.example.org:8443/audio?sig=secret"))
+            .isEqualTo("cdn.example.org")
+        assertThat(YtDlpOutputParser.extractHostname("No URL included in resolver output")).isNull()
+        assertThat(ManagedSubprocessRunner.sanitizeHostname("EXAMPLE.org.")).isEqualTo("example.org")
+        assertThat(ManagedSubprocessRunner.sanitizeHostname("https://example.org/private?token=x")).isNull()
+    }
+
+    @Test
     fun `distinguishes empty output malformed output empty search null entries and ndjson`() {
         assertThat(YtDlpOutputParser.parseStructuredOutput("   "))
             .isInstanceOf(YtDlpParseOutcome.EmptyOutput::class.java)

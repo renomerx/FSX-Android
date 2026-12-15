@@ -36,7 +36,58 @@ jobs:
           ./gradlew --version --no-daemon
 
       - name: Run Android Lint
-        run: ./gradlew lintDebug --no-daemon --stacktrace
+        shell: bash
+        run: |
+          set +e
+          ./gradlew lintDebug --no-daemon --stacktrace > "$RUNNER_TEMP/fsx-lint.log" 2>&1
+          lint_status=$?
+          cat "$RUNNER_TEMP/fsx-lint.log"
+          if [ "$lint_status" -ne 0 ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          def escape(value):
+              return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          reports = list(Path(".").glob("**/build/reports/lint-results-*.xml"))
+          found = False
+          for report in reports:
+              try:
+                  root = ET.parse(report).getroot()
+              except ET.ParseError:
+                  continue
+              for issue in root.iter("issue"):
+                  found = True
+                  location = issue.find("location")
+                  path = (location.attrib.get("file", "") if location is not None else "")
+                  line = (location.attrib.get("line", "") if location is not None else "")
+                  try:
+                      path = str(Path(path).resolve().relative_to(Path.cwd()))
+                  except (ValueError, OSError):
+                      path = ""
+                  level = "error" if issue.attrib.get("severity", "").lower() in ("error", "fatal") else "warning"
+                  title = issue.attrib.get("id", "Android Lint")
+                  message = issue.attrib.get("message", "Lint issue")
+                  location_args = f" file={path}" if path else ""
+                  location_args += f",line={line}" if line else ""
+                  print(f"::{level}{location_args} title={escape(title)}::{escape(message)}")
+          if not found:
+              log = Path(os.environ["RUNNER_TEMP"]) / "fsx-lint.log"
+              all_lines = log.read_text(errors="replace").splitlines()
+              relevant = [line for line in all_lines if re.search(
+                  r"(?:^e:\s|\berror:|What went wrong|Compilation error|Unresolved reference|Type mismatch|Overload resolution ambiguity|^FAILURE:)",
+                  line,
+                  re.IGNORECASE,
+              )]
+              lines = relevant[-40:] if relevant else all_lines[-30:]
+              details = "\n".join(lines)
+              print(f"::error title=Gradle lint failure::{escape(details[:5000])}")
+          PY
+          fi
+          exit "$lint_status"
 
       - name: Upload lint reports
         if: always()

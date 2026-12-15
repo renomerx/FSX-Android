@@ -154,10 +154,15 @@ enum class DiagnosticComponent {
     PYTHON_EXECUTION,
     YTDLP_EXECUTION,
     MEDIA_INFO_RETRIEVAL,
+    LIVE_CANDIDATE_DISCOVERY,
+    DETAILED_MEDIA_INSPECTION,
     STRUCTURED_OUTPUT_PARSING,
     AUTHORIZED_AUDIO_ACQUISITION,
     FFMPEG_PROCESSING,
+    FFPROBE_VERIFICATION,
+    METADATA_INJECTION,
     MEDIA3_PLAYBACK,
+    OFFLINE_LIBRARY_PUBLICATION,
 }
 
 enum class ComponentCheckStatus {
@@ -197,6 +202,17 @@ data class ExtractionInvocationMetric(
     val timeoutOrigin: String? = null,
     val outcomeCode: ErrorCode? = null,
     val summary: String = "",
+    val stdoutComplete: Boolean = true,
+    val stderrComplete: Boolean = true,
+    val stdoutTruncated: Boolean = false,
+    val stderrTruncated: Boolean = false,
+    val boundedStderrTail: String = "",
+    /** Explicitly parsed remote host only; no URL paths, queries, credentials, or user data. */
+    val failingHostname: String? = null,
+    val requestedHostname: String? = null,
+    val networkFailureKind: String? = null,
+    /** Coarse state snapshot (transport/validated/private-DNS/dns-count/proxy presence only). */
+    val networkContext: String? = null,
 )
 
 data class ExtractionRuntimeDiagnostics(

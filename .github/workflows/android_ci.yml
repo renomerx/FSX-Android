@@ -36,10 +36,55 @@ jobs:
           ./gradlew --version --no-daemon
 
       - name: Run debug unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+        shell: bash
+        run: |
+          set +e
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace > "$RUNNER_TEMP/fsx-unit-tests.log" 2>&1
+          test_status=$?
+          cat "$RUNNER_TEMP/fsx-unit-tests.log"
+          if [ "$test_status" -ne 0 ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import xml.etree.ElementTree as ET
+
+          def command_escape(value):
+              return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          found = False
+          for report in Path(".").glob("**/build/test-results/testDebugUnitTest/TEST-*.xml"):
+              try:
+                  root = ET.parse(report).getroot()
+              except ET.ParseError:
+                  continue
+              for case in root.iter("testcase"):
+                  for failure in list(case):
+                      if failure.tag not in ("failure", "error"):
+                          continue
+                      found = True
+                      detail = failure.attrib.get("message", "") or (failure.text or "")
+                      text = f"{case.attrib.get('classname', '')}.{case.attrib.get('name', '')}: {detail}"
+                      print(f"::error title=Unit test failure::{command_escape(text[:3000])}")
+          if not found:
+              log = Path(__import__("os").environ["RUNNER_TEMP"]) / "fsx-unit-tests.log"
+              all_lines = log.read_text(errors="replace").splitlines()
+              relevant = [line for line in all_lines if re.search(
+                  r"(?:^e:\s|\berror:|What went wrong|Compilation error|Unresolved reference|Type mismatch|Overload resolution ambiguity|^FAILURE:)",
+                  line,
+                  re.IGNORECASE,
+              )]
+              lines = relevant[-40:] if relevant else all_lines[-30:]
+              print(f"::error title=Gradle unit-test failure::{command_escape(chr(10).join(lines)[:5000])}")
+          PY
+          fi
+          exit "$test_status"
 
       - name: Assemble debug APK
+        id: assemble_debug_apk
         run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Assemble release APK
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Upload unit test reports
         if: always()
@@ -51,10 +96,10 @@ jobs:
           retention-days: 14
 
       - name: Upload debug APK
-        if: success()
+        if: steps.assemble_debug_apk.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: fsx-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: warn
           retention-days: 14

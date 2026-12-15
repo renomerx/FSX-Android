@@ -4,7 +4,12 @@
  */
 package dev.renomerx.fsx.core.extractor
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.renomerx.fsx.core.common.extensions.redactUrlForLogs
 import dev.renomerx.fsx.core.common.result.ErrorCode
@@ -156,7 +161,9 @@ class YoutubeDlExtractionRuntime internal constructor(
         }
 
         return runDeduplicated(inFlightSearches, cacheKey) {
-            executeSearchInternal(cleanQuery, boundedLimit, cacheKey)
+            retryTransientRead {
+                executeSearchInternal(cleanQuery, boundedLimit, cacheKey)
+            }
         }
     }
 
@@ -182,6 +189,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = if (isCold) 18_000L else 8_000L,
                 inactivityTimeoutMs = 18_000L,
                 overallDeadlineMs = if (isCold) 42_000L else 28_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY,
             )
 
             return withPermitBounded(searchSemaphore, budget.queueWaitTimeoutMs, "search_queue") { queueWaitMs ->
@@ -194,6 +202,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--skip-download")
                     add("--no-update")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
+                    addYtDlpRuntimeOptions(paths)
                     add("--socket-timeout"); add("12")
                     add("ytsearch$boundedLimit:$cleanQuery")
                 }
@@ -257,6 +266,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = if (isCold) 20_000L else 9_000L,
                 inactivityTimeoutMs = 20_000L,
                 overallDeadlineMs = if (isCold) 45_000L else 30_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY,
             )
 
             return withPermitBounded(inspectSemaphore, budget.queueWaitTimeoutMs, "inspect_queue") { queueWaitMs ->
@@ -268,9 +278,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--skip-download")
                     add("--no-update")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
-                    paths.quickJsBin?.let { qjs ->
-                        add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
-                    }
+                    addYtDlpRuntimeOptions(paths)
                     add("--socket-timeout"); add("12")
                     add(validUrl)
                 }
@@ -279,6 +287,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     operationType = ExtractionOperationType.INSPECT_URL,
                     command = cmd,
                     environment = paths.ytdlpEnvironment,
+                    diagnosticHostHint = runCatching { java.net.URI(validUrl).host }.getOrNull(),
                     budget = budget,
                 )
                 val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
@@ -367,6 +376,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = if (isCold) 18_000L else 8_000L,
                 inactivityTimeoutMs = 18_000L,
                 overallDeadlineMs = if (isCold) 40_000L else 28_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.OVERALL_DEADLINE_ONLY,
             )
 
             return withPermitBounded(streamSemaphore, budget.queueWaitTimeoutMs, "stream_queue") { queueWaitMs ->
@@ -378,9 +388,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--skip-download")
                     add("--no-update")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
-                    paths.quickJsBin?.let { qjs ->
-                        add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
-                    }
+                    addYtDlpRuntimeOptions(paths)
                     add("--socket-timeout"); add("12")
                     add(validUrl)
                 }
@@ -389,6 +397,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     operationType = ExtractionOperationType.RESOLVE_STREAM,
                     command = cmd,
                     environment = paths.ytdlpEnvironment,
+                    diagnosticHostHint = runCatching { java.net.URI(validUrl).host }.getOrNull(),
                     budget = budget,
                 )
                 val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
@@ -406,6 +415,12 @@ class YoutubeDlExtractionRuntime internal constructor(
                             correlationId = corrId,
                         )
                     }
+                    is SubprocessOutcome.OutputLimitExceeded -> FsxResult.Error(
+                        "Stream resolver output exceeded its safe size limit.", code = ErrorCode.PARSE_ERROR, correlationId = corrId,
+                    )
+                    is SubprocessOutcome.OutputReadFailed -> FsxResult.Error(
+                        "Stream resolver output was interrupted before completion.", code = ErrorCode.PARSE_ERROR, correlationId = corrId,
+                    )
                     is SubprocessOutcome.SpawnFailed -> {
                         recordMetric(outcome.telemetry, "spawn_failed", 0, 0, ErrorCode.RUNTIME_NOT_READY, outcome.cause.message.orEmpty())
                         FsxResult.Error(
@@ -492,6 +507,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = 25_000L,
                 inactivityTimeoutMs = 45_000L,
                 overallDeadlineMs = 10 * 60_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.PROGRESS_ACTIVITY,
             )
 
             return withPermitBounded(downloadSemaphore, budget.queueWaitTimeoutMs, "download_queue") { queueWaitMs ->
@@ -513,12 +529,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--newline")
                     add("--no-update")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
-                    paths.quickJsBin?.let { qjs ->
-                        add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
-                    }
-                    paths.ffmpegBin?.let { ff ->
-                        add("--ffmpeg-location"); add(ff.absolutePath)
-                    }
+                    addYtDlpRuntimeOptions(paths)
                     add("--socket-timeout"); add("20")
                     add("--retries"); add("2")
                     add("--fragment-retries"); add("2")
@@ -570,6 +581,8 @@ class YoutubeDlExtractionRuntime internal constructor(
                     budget = budget,
                     redirectErrorStream = false,
                     onStdoutLine = lineHandler,
+                    progressLinePredicate = { line -> line.startsWith("[download]") &&
+                        YtDlpOutputParser.parseProgressLine(line, -1f, -1L) != null },
                     onStderrLine = { errLine ->
                         if (errLine.startsWith("[download]")) {
                             lineHandler(errLine)
@@ -592,6 +605,12 @@ class YoutubeDlExtractionRuntime internal constructor(
                             correlationId = corrId,
                         )
                     }
+                    is SubprocessOutcome.OutputLimitExceeded -> FsxResult.Error(
+                        "Download log output exceeded its safe size limit.", code = ErrorCode.EXTRACTION_FAILED, correlationId = corrId,
+                    )
+                    is SubprocessOutcome.OutputReadFailed -> FsxResult.Error(
+                        "Download output was interrupted before completion.", code = ErrorCode.EXTRACTION_FAILED, correlationId = corrId,
+                    )
                     is SubprocessOutcome.SpawnFailed -> {
                         recordMetric(outcome.telemetry, "spawn_failed", 0, 0, ErrorCode.RUNTIME_NOT_READY, outcome.cause.message.orEmpty())
                         FsxResult.Error(
@@ -678,6 +697,7 @@ class YoutubeDlExtractionRuntime internal constructor(
             coldStartupGraceMs = 15_000L,
             inactivityTimeoutMs = 45_000L,
             overallDeadlineMs = 180_000L,
+            inactivityPolicy = SubprocessInactivityPolicy.FILE_GROWTH,
         )
 
         return withPermitBounded(ffmpegSemaphore, budget.queueWaitTimeoutMs, "ffmpeg_queue") { queueWaitMs ->
@@ -711,6 +731,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 add(outputPath)
             }
 
+            val outFile = File(outputPath)
             val spec = SubprocessSpec(
                 correlationId = corrId,
                 operationType = ExtractionOperationType.FFMPEG_TRANSCODE,
@@ -719,10 +740,10 @@ class YoutubeDlExtractionRuntime internal constructor(
                 operationKey = jobId,
                 budget = budget,
                 redirectErrorStream = true,
+                progressFile = outFile,
             )
 
             val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
-            val outFile = File(outputPath)
             when (outcome) {
                 is SubprocessOutcome.Completed -> {
                     if (outcome.exitCode == 0 && outFile.exists() && outFile.length() > 512L) {
@@ -749,6 +770,10 @@ class YoutubeDlExtractionRuntime internal constructor(
                 is SubprocessOutcome.SpawnFailed -> {
                     outFile.delete()
                     FsxResult.Error("FFmpeg spawn failed: ${outcome.cause.message}", cause = outcome.cause, code = ErrorCode.PROCESSING_FAILED, correlationId = corrId)
+                }
+                is SubprocessOutcome.OutputLimitExceeded, is SubprocessOutcome.OutputReadFailed -> {
+                    outFile.delete()
+                    FsxResult.Error("FFmpeg output could not be completely captured.", code = ErrorCode.PROCESSING_FAILED, correlationId = corrId)
                 }
             }
         }
@@ -839,7 +864,11 @@ class YoutubeDlExtractionRuntime internal constructor(
             currentCoroutineContext().ensureActive()
             val res = block()
             if (res !is FsxResult.Error || attempt >= maxRetries) return res
-            val retryable = res.code == ErrorCode.TIMEOUT || res.code == ErrorCode.NETWORK_ERROR
+            // Only retry positively identified transient resolver/connection failures. Do not
+            // turn queue exhaustion, overall deadlines, TLS validation, authorization, or
+            // unsupported media into a longer second attempt.
+            val retryable = res.code == ErrorCode.NETWORK_ERROR &&
+                YtDlpOutputParser.isTransientNetworkFailure(res.message)
             if (!retryable) return res
             attempt++
             val jitterMs = Random.nextLong(100L, 350L)
@@ -869,6 +898,12 @@ class YoutubeDlExtractionRuntime internal constructor(
                     correlationId = corrId,
                 )
             }
+            is SubprocessOutcome.OutputLimitExceeded -> FsxResult.Error(
+                "Extractor JSON output exceeded its safe size limit.", code = ErrorCode.PARSE_ERROR, correlationId = corrId,
+            )
+            is SubprocessOutcome.OutputReadFailed -> FsxResult.Error(
+                "Extractor output was interrupted before it could be parsed.", code = ErrorCode.PARSE_ERROR, correlationId = corrId,
+            )
             is SubprocessOutcome.SpawnFailed -> {
                 recordMetric(outcome.telemetry, "spawn_failed", 0, 0, ErrorCode.RUNTIME_NOT_READY, outcome.cause.message.orEmpty())
                 FsxResult.Error(
@@ -999,6 +1034,18 @@ class YoutubeDlExtractionRuntime internal constructor(
             timeoutOrigin = telemetry.timeoutOrigin,
             outcomeCode = outcomeCode,
             summary = ManagedSubprocessRunner.sanitizeForLogs(summary),
+            stdoutComplete = telemetry.stdoutComplete,
+            stderrComplete = telemetry.stderrComplete,
+            stdoutTruncated = telemetry.stdoutTruncated,
+            stderrTruncated = telemetry.stderrTruncated,
+            boundedStderrTail = ManagedSubprocessRunner.sanitizeForLogs(telemetry.sanitizedStderrTail),
+            failingHostname = YtDlpOutputParser.extractHostname(telemetry.sanitizedStderrTail)
+                ?.let(ManagedSubprocessRunner::sanitizeHostname),
+            requestedHostname = telemetry.requestedHostname,
+            networkFailureKind = YtDlpOutputParser.networkFailureKind(telemetry.sanitizedStderrTail),
+            networkContext = if (outcomeCode == ErrorCode.NETWORK_ERROR || outcomeCode == ErrorCode.TIMEOUT) {
+                networkContextSnapshot()
+            } else null,
         )
         runtimeManager.recordInvocationMetric(metric)
         Timber.d(
@@ -1007,6 +1054,44 @@ class YoutubeDlExtractionRuntime internal constructor(
                 "parser=$parserOutcome cand=$filteredCount/$rawCount code=${metric.outcomeCode ?: "OK"}"
         )
     }
+
+    /** Matches youtubedl-android 0.18.1 execute() defaults while retaining the managed process lifecycle. */
+    private fun MutableList<String>.addYtDlpRuntimeOptions(paths: VerifiedRuntimePaths) {
+        paths.quickJsBin?.let { add("--js-runtimes"); add("quickjs:${it.absolutePath}") }
+        paths.ffmpegBin?.let { add("--ffmpeg-location"); add(it.absolutePath) }
+    }
+
+    private fun networkContextSnapshot(): String = runCatching {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE) != PackageManager.PERMISSION_GRANTED) {
+            return@runCatching "accessNetworkStatePermission=missing"
+        }
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            ?: return@runCatching "connectivityManager=unavailable"
+        val network = connectivity.activeNetwork
+        val processProxyEnv = listOf("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+            .any { !System.getenv(it).isNullOrBlank() }
+        if (network == null) {
+            return@runCatching "activeNetwork=none processProxyEnv=$processProxyEnv"
+        }
+        val capabilities = connectivity.getNetworkCapabilities(network)
+        val links = connectivity.getLinkProperties(network)
+        val transports = buildList {
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) add("wifi")
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) add("cellular")
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) add("ethernet")
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) add("vpn")
+        }.ifEmpty { listOf("other_or_unknown") }
+        val privateDns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            links?.isPrivateDnsActive?.toString() ?: "unknown"
+        } else {
+            "unsupported_api"
+        }
+        "activeNetwork=present internet=${capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true} " +
+            "validated=${capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true} " +
+            "transports=${transports.joinToString("+")} privateDnsActive=$privateDns " +
+            "dnsServerCount=${links?.dnsServers?.size ?: 0} androidProxyConfigured=${links?.httpProxy != null} " +
+            "processProxyEnvConfigured=$processProxyEnv"
+    }.getOrElse { "networkSnapshot=failed(${it.javaClass.simpleName})" }
 
     private fun newCorrId(prefix: String): String =
         "${prefix}_${UUID.randomUUID().toString().take(8)}"
