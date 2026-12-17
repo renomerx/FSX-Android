@@ -1,6 +1,6 @@
 
 Contributing to FSX
-Developer: Renomerx (@renomerx) | https://github.com/renomerx/fsx
+Developer: Renomerx (@renomerx) | https://github.com/renomerx/FSX-Android
 
 Steps
 Fork the repo
