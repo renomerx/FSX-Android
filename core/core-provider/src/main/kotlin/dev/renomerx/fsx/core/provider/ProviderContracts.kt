@@ -154,11 +154,26 @@ enum class DiagnosticComponent {
     PYTHON_EXECUTION,
     YTDLP_EXECUTION,
     MEDIA_INFO_RETRIEVAL,
+    DETAILED_MEDIA_INSPECTION,
     STRUCTURED_OUTPUT_PARSING,
     AUTHORIZED_AUDIO_ACQUISITION,
     FFMPEG_PROCESSING,
+    FFPROBE_VERIFICATION,
+    METADATA_EMBEDDING,
     MEDIA3_PLAYBACK,
+    OFFLINE_LIBRARY_PUBLICATION,
 }
+
+data class ProbedMediaInfo(
+    val containerFormat: String,
+    val audioCodec: String,
+    val hasVideoStream: Boolean,
+    val sampleRateHz: Int? = null,
+    val channelCount: Int? = null,
+    val bitrateKbps: Int? = null,
+    val durationMs: Long? = null,
+    val fileSizeBytes: Long = 0L,
+)
 
 enum class ComponentCheckStatus {
     NOT_CHECKED,
@@ -197,6 +212,11 @@ data class ExtractionInvocationMetric(
     val timeoutOrigin: String? = null,
     val outcomeCode: ErrorCode? = null,
     val summary: String = "",
+    val stdoutComplete: Boolean = true,
+    val stderrComplete: Boolean = true,
+    val stdoutTruncated: Boolean = false,
+    val stderrTruncated: Boolean = false,
+    val boundedStderrTail: String = "",
 )
 
 data class ExtractionRuntimeDiagnostics(
@@ -223,6 +243,7 @@ data class ExtractionRuntimeDiagnostics(
     val lastSuccessfulTestAtMs: Long? = null,
     val lastFailureReason: String? = null,
     val lastFailureAtMs: Long? = null,
+    val networkDiagnosticSummary: String? = null,
     val recentMetrics: List<ExtractionInvocationMetric> = emptyList(),
 )
 
@@ -304,6 +325,28 @@ interface PermittedExtractionAdapter {
 
     suspend fun runDiagnostics(includeNetworkProbe: Boolean = true): ExtractionRuntimeDiagnostics =
         runtimeDiagnostics()
+
+    suspend fun runFullEndToEndDiagnostics(permittedTestUrl: String? = null): ExtractionRuntimeDiagnostics =
+        runDiagnostics(includeNetworkProbe = true)
+
+    fun recordPlaybackOutcome(verified: Boolean, detail: String) = Unit
+
+    fun recordAcquisitionOutcome(verified: Boolean, detail: String) = Unit
+
+    fun recordMetadataOutcome(verified: Boolean, detail: String) = Unit
+
+    fun recordLibraryPublicationOutcome(verified: Boolean, detail: String) = Unit
+
+    suspend fun probeAudioFile(filePath: String): ProbedMediaInfo? = null
+
+    suspend fun remuxAudioWithFfmpeg(
+        jobId: String,
+        inputPath: String,
+        outputPath: String,
+    ): FsxResult<Unit> = FsxResult.Error(
+        message = "FFmpeg remuxing is unavailable.",
+        code = ErrorCode.PROCESSING_FAILED,
+    )
 
     fun exportSanitizedDiagnosticsReport(): String = runtimeDiagnostics().statusMessage
 

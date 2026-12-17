@@ -605,10 +605,16 @@ object YtDlpOutputParser {
                 ErrorCode.FILE_NOT_FOUND to "Media entry is unavailable or removed at source."
             "timed out" in low || "timeout" in low ->
                 ErrorCode.TIMEOUT to "Media extractor timed out while contacting source."
-            "certificate" in low || "ssl" in low || "unable to resolve" in low || "failed to resolve" in low ||
-                "network is unreachable" in low || "connection reset" in low || "connection refused" in low ||
-                "temporary failure in name resolution" in low || "urlopen error" in low ->
-                ErrorCode.NETWORK_ERROR to "Network or TLS error during media extraction."
+            isDnsResolutionError(msg) -> {
+                val host = extractFailingHostname(msg)
+                val hostNote = host?.let { " for $it" }.orEmpty()
+                ErrorCode.NETWORK_ERROR to "DNS lookup failed$hostNote (hostname could not be resolved). Verify DNS, Private DNS, or network connection."
+            }
+            "certificate" in low || "ssl" in low ->
+                ErrorCode.NETWORK_ERROR to "TLS certificate validation failed during media extraction."
+            "network is unreachable" in low || "connection reset" in low || "connection refused" in low ||
+                "urlopen error" in low ->
+                ErrorCode.NETWORK_ERROR to "Network connection error during media extraction."
             "no space left" in low ->
                 ErrorCode.INSUFFICIENT_STORAGE to "Insufficient device storage during extraction."
             "ffmpeg" in low || "postprocessing" in low ->
@@ -633,6 +639,98 @@ object YtDlpOutputParser {
         "flac" -> "audio/flac"
         "wav" -> "audio/wav"
         else -> "audio/mp4"
+    }
+
+    private val DNS_HOST_REGEX = Regex(
+        """(?:Failed to resolve\s+['"]?|host(?:name)?=\s*['"]?|https?://)([A-Za-z0-9.-]+\.[A-Za-z]{2,})""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isDnsResolutionError(stderr: String?): Boolean {
+        val low = stderr?.lowercase().orEmpty()
+        if (low.isBlank()) return false
+        return "errno 7" in low ||
+            "no address associated with hostname" in low ||
+            "nameresolutionerror" in low ||
+            "temporary failure in name resolution" in low ||
+            "name or service not known" in low ||
+            "getaddrinfo failed" in low ||
+            "failed to resolve" in low ||
+            "unable to resolve" in low
+    }
+
+    fun extractFailingHostname(stderr: String?): String? {
+        val raw = stderr.orEmpty()
+        val explicit = DNS_HOST_REGEX.find(raw)?.groupValues?.getOrNull(1)?.lowercase()
+        if (!explicit.isNullOrBlank()) return explicit
+        val urlMatch = Regex("https?://([A-Za-z0-9.-]+)").find(raw)?.groupValues?.getOrNull(1)?.lowercase()
+        return urlMatch?.takeIf { '.' in it }
+    }
+
+    fun parseFfprobeJson(rawJson: String, fileSizeBytes: Long = 0L): dev.renomerx.fsx.core.provider.ProbedMediaInfo? {
+        val clean = rawJson.trim()
+        if (clean.isEmpty()) return null
+        val root = runCatching { jsonParser.parseToJsonElement(clean) as? JsonObject }.getOrNull() ?: return null
+        val formatObj = root["format"] as? JsonObject
+        val streamsArr = root["streams"] as? JsonArray ?: return null
+
+        var hasAudio = false
+        var hasVideo = false
+        var audioCodec = ""
+        var sampleRate: Int? = null
+        var channels: Int? = null
+        var streamBitrate: Int? = null
+        var streamDurationSec: Double? = null
+
+        for (elem in streamsArr) {
+            val s = elem as? JsonObject ?: continue
+            val codecType = s.str("codec_type")?.lowercase()
+            when (codecType) {
+                "video" -> {
+                    val disp = s["disposition"] as? JsonObject
+                    val attachedPic = disp?.int("attached_pic") == 1
+                    if (!attachedPic) hasVideo = true
+                }
+                "audio" -> if (!hasAudio) {
+                    hasAudio = true
+                    audioCodec = s.str("codec_name")?.lowercase().orEmpty()
+                    sampleRate = s.str("sample_rate")?.toIntOrNull() ?: s.int("sample_rate")
+                    channels = s.int("channels")
+                    streamBitrate = s.str("bit_rate")?.toLongOrNull()?.div(1000L)?.toInt()
+                        ?: s.lng("bit_rate")?.div(1000L)?.toInt()
+                    streamDurationSec = s.str("duration")?.toDoubleOrNull() ?: s.dbl("duration")
+                }
+            }
+        }
+        if (!hasAudio) return null
+
+        val fmtName = formatObj?.str("format_name")?.lowercase().orEmpty()
+        val fmtDurationSec = formatObj?.str("duration")?.toDoubleOrNull() ?: formatObj?.dbl("duration")
+        val fmtBitrate = formatObj?.str("bit_rate")?.toLongOrNull()?.div(1000L)?.toInt()
+            ?: formatObj?.lng("bit_rate")?.div(1000L)?.toInt()
+        val fmtSize = formatObj?.str("size")?.toLongOrNull() ?: formatObj?.lng("size") ?: fileSizeBytes
+
+        val normalizedContainer = when {
+            "mp3" in fmtName -> "mp3"
+            "flac" in fmtName -> "flac"
+            "webm" in fmtName || "matroska" in fmtName -> if (audioCodec == "opus") "opus" else "webm"
+            "ogg" in fmtName -> if (audioCodec == "opus") "opus" else "ogg"
+            "mp4" in fmtName || "m4a" in fmtName || "mov" in fmtName -> "m4a"
+            "wav" in fmtName -> "wav"
+            else -> audioCodec.ifBlank { "m4a" }
+        }
+        val finalDurationMs = (fmtDurationSec ?: streamDurationSec)?.takeIf { it > 0.0 }?.times(1000.0)?.toLong()
+
+        return dev.renomerx.fsx.core.provider.ProbedMediaInfo(
+            containerFormat = normalizedContainer,
+            audioCodec = audioCodec.ifBlank { normalizedContainer },
+            hasVideoStream = hasVideo,
+            sampleRateHz = sampleRate,
+            channelCount = channels,
+            bitrateKbps = streamBitrate ?: fmtBitrate,
+            durationMs = finalDurationMs,
+            fileSizeBytes = fmtSize,
+        )
     }
 
     private fun qualityFromParams(ext: String, abr: Int?): AudioQuality = when {

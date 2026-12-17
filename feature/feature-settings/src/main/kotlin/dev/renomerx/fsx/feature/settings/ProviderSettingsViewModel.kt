@@ -397,6 +397,28 @@ class ProviderSettingsViewModel @Inject constructor(
         }
     }
 
+    fun runFullEndToEndDiagnostics() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingRuntime = true, statusBanner = null, errorBanner = null) }
+            val rt = withContext(Dispatchers.IO) {
+                extractionAdapter.runFullEndToEndDiagnostics()
+            }
+            refreshProvidersAndStorage()
+            _uiState.update {
+                it.copy(
+                    isUpdatingRuntime = false,
+                    runtimeDiagnostics = rt,
+                    statusBanner = if (rt.healthState == dev.renomerx.fsx.core.provider.RuntimeHealthState.OPERATIONAL) {
+                        rt.statusMessage
+                    } else null,
+                    errorBanner = if (rt.healthState == dev.renomerx.fsx.core.provider.RuntimeHealthState.FAILED ||
+                        rt.healthState == dev.renomerx.fsx.core.provider.RuntimeHealthState.DEGRADED
+                    ) rt.statusMessage else null,
+                )
+            }
+        }
+    }
+
     fun updateExtractionRuntime() {
         viewModelScope.launch {
             _uiState.update { it.copy(isUpdatingRuntime = true, statusBanner = null, errorBanner = null) }

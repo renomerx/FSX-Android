@@ -15,8 +15,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -35,6 +37,7 @@ class ManagedSubprocessRunnerTest {
         private val waitMillis: Long = 10L,
         private val exitCodeValue: Int = 0,
         private val throwInterruptedIoOnDestroy: Boolean = false,
+        private val customStdoutStream: InputStream? = null,
         private val onStart: (() -> Unit)? = null,
         private val onDestroyHook: (() -> Unit)? = null,
     ) : Process() {
@@ -42,7 +45,7 @@ class ManagedSubprocessRunnerTest {
         private val destroyed = AtomicBoolean(false)
         private val destroyCalls = AtomicInteger(0)
 
-        private val stdoutStream: InputStream = if (!throwInterruptedIoOnDestroy) {
+        private val stdoutStream: InputStream = customStdoutStream ?: if (!throwInterruptedIoOnDestroy) {
             ByteArrayInputStream(stdoutText.toByteArray(Charsets.UTF_8))
         } else {
             object : InputStream() {
@@ -251,5 +254,161 @@ class ManagedSubprocessRunnerTest {
         assertThat(clean).doesNotContain("secret99")
         assertThat(clean).doesNotContain("abc123")
         assertThat(clean).contains("?***")
+    }
+
+    @Test
+    fun `quiet inspection beyond inactivity threshold succeeds when inactivity policy is DISABLED`() = runBlocking {
+        val runner = ManagedSubprocessRunner(Dispatchers.IO, watchdogIntervalMs = 20L) {
+            FakeProcess(
+                stdoutText = """{"id":"quiet-ok"}""",
+                waitMillis = 240L,
+            )
+        }
+        val out = runner.run(
+            SubprocessSpec(
+                correlationId = "quiet-inspect",
+                operationType = ExtractionOperationType.INSPECT_URL,
+                command = listOf("yt-dlp", "--dump-single-json"),
+                budget = SubprocessTimeoutBudget(
+                    queueWaitTimeoutMs = 1_000L,
+                    coldStartupGraceMs = 30L,
+                    inactivityTimeoutMs = 60L,
+                    overallDeadlineMs = 2_000L,
+                    inactivityPolicy = SubprocessInactivityPolicy.DISABLED,
+                ),
+            )
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.Completed::class.java)
+        val completed = out as SubprocessOutcome.Completed
+        assertThat(completed.exitCode).isEqualTo(0)
+        assertThat(completed.stdout).contains("quiet-ok")
+    }
+
+    @Test
+    fun `download chatter without progress lines times out under PROGRESS_LINES`() = runBlocking {
+        val chatterStream = object : InputStream() {
+            private val gate = CountDownLatch(1)
+            private val initial = "[youtube] Extracting URL metadata...\n".toByteArray(Charsets.UTF_8)
+            private var pos = 0
+            override fun read(): Int {
+                if (pos < initial.size) return initial[pos++].toInt() and 0xFF
+                gate.await(5, TimeUnit.SECONDS)
+                throw InterruptedIOException("read interrupted by close() on another thread")
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos < initial.size) {
+                    val count = minOf(len, initial.size - pos)
+                    System.arraycopy(initial, pos, b, off, count)
+                    pos += count
+                    return count
+                }
+                gate.await(5, TimeUnit.SECONDS)
+                throw InterruptedIOException("read interrupted by close() on another thread")
+            }
+
+            override fun close() {
+                gate.countDown()
+            }
+        }
+        val runner = ManagedSubprocessRunner(Dispatchers.IO, watchdogIntervalMs = 20L) {
+            FakeProcess(
+                waitMillis = 2_000L,
+                throwInterruptedIoOnDestroy = true,
+                customStdoutStream = chatterStream,
+            )
+        }
+        val out = runner.run(
+            SubprocessSpec(
+                correlationId = "stall-dl",
+                operationType = ExtractionOperationType.DOWNLOAD,
+                command = listOf("yt-dlp", "dl"),
+                progressPredicate = { line -> "[download]" in line && "%" in line },
+                budget = SubprocessTimeoutBudget(
+                    queueWaitTimeoutMs = 1_000L,
+                    coldStartupGraceMs = 20L,
+                    inactivityTimeoutMs = 90L,
+                    overallDeadlineMs = 2_000L,
+                    inactivityPolicy = SubprocessInactivityPolicy.PROGRESS_LINES,
+                ),
+            )
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.TimedOut::class.java)
+        assertThat((out as SubprocessOutcome.TimedOut).timeoutOrigin).isEqualTo("inactivity_90ms")
+    }
+
+    @Test
+    fun `growing output file prevents premature inactivity timeout under OUTPUT_FILE_GROWTH`(@TempDir tempDir: File) = runBlocking {
+        val outFile = File(tempDir, "out.mp3")
+        outFile.writeBytes(ByteArray(32))
+        val runner = ManagedSubprocessRunner(Dispatchers.IO, watchdogIntervalMs = 20L) {
+            Thread {
+                repeat(6) {
+                    Thread.sleep(35L)
+                    outFile.appendBytes(ByteArray(64))
+                }
+            }.apply { isDaemon = true }.start()
+            FakeProcess(stdoutText = "", waitMillis = 240L, exitCodeValue = 0)
+        }
+        val out = runner.run(
+            SubprocessSpec(
+                correlationId = "ffmpeg-grow",
+                operationType = ExtractionOperationType.FFMPEG_TRANSCODE,
+                command = listOf("ffmpeg"),
+                progressFile = outFile,
+                budget = SubprocessTimeoutBudget(
+                    queueWaitTimeoutMs = 1_000L,
+                    coldStartupGraceMs = 20L,
+                    inactivityTimeoutMs = 110L,
+                    overallDeadlineMs = 2_000L,
+                    inactivityPolicy = SubprocessInactivityPolicy.OUTPUT_FILE_GROWTH,
+                ),
+            )
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.Completed::class.java)
+        assertThat((out as SubprocessOutcome.Completed).exitCode).isEqualTo(0)
+    }
+
+    @Test
+    fun `stdout IO failure reports OutputReadFailed instead of returning empty output`() = runBlocking {
+        val failingStream = object : InputStream() {
+            override fun read(): Int = throw IOException("broken pipe during extraction")
+        }
+        val runner = ManagedSubprocessRunner(Dispatchers.IO, watchdogIntervalMs = 20L) {
+            FakeProcess(waitMillis = 20L, exitCodeValue = 0, customStdoutStream = failingStream)
+        }
+        val out = runner.run(
+            SubprocessSpec(
+                correlationId = "read-fail",
+                operationType = ExtractionOperationType.INSPECT_URL,
+                command = listOf("yt-dlp"),
+                budget = SubprocessTimeoutBudget(1_000L, 1_000L, 1_000L, 2_000L),
+            )
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.OutputReadFailed::class.java)
+        val readFail = out as SubprocessOutcome.OutputReadFailed
+        assertThat(readFail.streamName).isEqualTo("stdout")
+        assertThat(readFail.reason).contains("broken pipe")
+    }
+
+    @Test
+    fun `exceeding maxStdoutBytes returns OutputLimitExceeded and cleans up process`() = runBlocking {
+        val runner = ManagedSubprocessRunner(Dispatchers.IO, watchdogIntervalMs = 20L) {
+            FakeProcess(stdoutText = "x".repeat(512), waitMillis = 20L)
+        }
+        val out = runner.run(
+            SubprocessSpec(
+                correlationId = "limit-test",
+                operationType = ExtractionOperationType.SEARCH,
+                command = listOf("yt-dlp"),
+                maxStdoutBytes = 64,
+                budget = SubprocessTimeoutBudget(1_000L, 1_000L, 1_000L, 2_000L),
+            )
+        )
+        assertThat(out).isInstanceOf(SubprocessOutcome.OutputLimitExceeded::class.java)
+        val limitOut = out as SubprocessOutcome.OutputLimitExceeded
+        assertThat(limitOut.streamName).isEqualTo("stdout")
+        assertThat(limitOut.maxBytes).isEqualTo(64)
+        assertThat(runner.activeProcessCount()).isEqualTo(0)
     }
 }

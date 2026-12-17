@@ -171,4 +171,83 @@ class AudioProcessingEngineTest {
         job.join()
         assertThat(File(tempDir, "job5_processed.mp3").exists()).isFalse()
     }
+
+    @Test
+    fun `ConvertToMp3 prioritizes FFmpeg over Android fallback for compressed input without double lossy pass`() = runBlocking {
+        val wav = File(tempDir, "fixture.wav")
+        createSineWav(wav, durationSec = 0.25)
+        // Generate valid MP3 bytes to mimic FFmpeg producing a valid output container
+        val validMp3Res = AudioProcessingEngine.processAudio(
+            jobId = "prep",
+            inputFile = wav,
+            inputExtension = "wav",
+            inputMimeType = "audio/wav",
+            mode = AudioProcessingMode.ConvertToMp3(192),
+        )
+        val validMp3Bytes = (validMp3Res as FsxResult.Success).data.outputFile.readBytes()
+
+        val webmStub = File(tempDir, "source.webm").apply { writeBytes(validMp3Bytes) }
+        var ffmpegInvocations = 0
+        val res = AudioProcessingEngine.processAudio(
+            jobId = "job_ffmpeg",
+            inputFile = webmStub,
+            inputExtension = "webm",
+            inputMimeType = "audio/webm",
+            mode = AudioProcessingMode.ConvertToMp3(192),
+            ffmpegTranscoder = { _, out, targetExt, br ->
+                ffmpegInvocations++
+                assertThat(targetExt).isEqualTo("mp3")
+                assertThat(br).isEqualTo(192)
+                out.writeBytes(validMp3Bytes)
+                FsxResult.Success(Unit)
+            },
+        )
+        assertThat(res).isInstanceOf(FsxResult.Success::class.java)
+        val processed = (res as FsxResult.Success).data
+        assertThat(ffmpegInvocations).isEqualTo(1)
+        assertThat(processed.converted).isTrue()
+        assertThat(processed.processingSummary).contains("FFmpeg")
+    }
+
+    @Test
+    fun `ConvertContainer remuxes compatible AAC mp4 to m4a without lossy re-encoding`() = runBlocking {
+        val wav = File(tempDir, "remux_src.wav")
+        createSineWav(wav, durationSec = 0.25)
+        val validMp3Res = AudioProcessingEngine.processAudio(
+            jobId = "prep2",
+            inputFile = wav,
+            inputExtension = "wav",
+            inputMimeType = "audio/wav",
+            mode = AudioProcessingMode.ConvertToMp3(192),
+        )
+        val validBytes = (validMp3Res as FsxResult.Success).data.outputFile.readBytes()
+        val mp4Stub = File(tempDir, "audio_only.mp4").apply { writeBytes(validBytes) }
+
+        var remuxCount = 0
+        var transcodeCount = 0
+        val res = AudioProcessingEngine.processAudio(
+            jobId = "job_remux",
+            inputFile = mp4Stub,
+            inputExtension = "mp4",
+            inputMimeType = "audio/mp4",
+            mode = AudioProcessingMode.ConvertContainer("m4a", 192),
+            ffmpegTranscoder = { _, _, _, _ ->
+                transcodeCount++
+                FsxResult.Success(Unit)
+            },
+            ffmpegRemuxer = { _, out, ext ->
+                remuxCount++
+                assertThat(ext).isEqualTo("m4a")
+                out.writeBytes(validBytes)
+                FsxResult.Success(Unit)
+            },
+        )
+        assertThat(res).isInstanceOf(FsxResult.Success::class.java)
+        val data = (res as FsxResult.Success).data
+        assertThat(remuxCount).isEqualTo(1)
+        assertThat(transcodeCount).isEqualTo(0)
+        assertThat(data.outputExtension).isEqualTo("m4a")
+        assertThat(data.outputMimeType).isEqualTo("audio/mp4")
+        assertThat(data.processingSummary).contains("Remuxed")
+    }
 }

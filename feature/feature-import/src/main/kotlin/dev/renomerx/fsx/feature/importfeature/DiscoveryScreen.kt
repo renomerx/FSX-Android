@@ -232,7 +232,10 @@ fun DiscoveryScreen(
             }
         }
 
-        if (uiState.extractionStage != ExtractionStage.IDLE && uiState.extractionStage != ExtractionStage.FAILED) {
+        if (uiState.extractionStage != ExtractionStage.IDLE &&
+            uiState.extractionStage != ExtractionStage.FAILED &&
+            uiState.extractionStage != ExtractionStage.COMPLETED
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -672,6 +675,7 @@ private fun SectionHeader(title: String) {
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RemoteTrackRow(
     track: RemoteTrack,
@@ -730,8 +734,9 @@ private fun RemoteTrackRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.padding(top = 3.dp),
             ) {
                 ProviderBadge(track.provider, track.sourcePlatform)

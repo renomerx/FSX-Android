@@ -10,12 +10,15 @@ import dev.renomerx.fsx.core.common.extensions.redactUrlForLogs
 import dev.renomerx.fsx.core.common.result.ErrorCode
 import dev.renomerx.fsx.core.common.result.FsxResult
 import dev.renomerx.fsx.core.provider.CanonicalRecording
+import dev.renomerx.fsx.core.provider.ComponentCheckStatus
+import dev.renomerx.fsx.core.provider.DiagnosticComponent
 import dev.renomerx.fsx.core.provider.ExtractedDownloadResult
 import dev.renomerx.fsx.core.provider.ExtractedStreamResult
 import dev.renomerx.fsx.core.provider.ExtractionCapabilityStatus
 import dev.renomerx.fsx.core.provider.ExtractionInvocationMetric
 import dev.renomerx.fsx.core.provider.ExtractionRuntimeDiagnostics
 import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
+import dev.renomerx.fsx.core.provider.ProbedMediaInfo
 import dev.renomerx.fsx.core.provider.RemoteTrack
 import dev.renomerx.fsx.core.provider.RuntimeHealthState
 import dev.renomerx.fsx.core.provider.RuntimeInitState
@@ -130,6 +133,164 @@ class YoutubeDlExtractionRuntime internal constructor(
     override suspend fun runDiagnostics(includeNetworkProbe: Boolean): ExtractionRuntimeDiagnostics =
         runtimeManager.runDiagnostics(includeNetworkProbe)
 
+    override suspend fun runFullEndToEndDiagnostics(permittedTestUrl: String?): ExtractionRuntimeDiagnostics =
+        runtimeManager.runFullEndToEndDiagnostics(permittedTestUrl)
+
+    override fun recordPlaybackOutcome(verified: Boolean, detail: String) {
+        runtimeManager.recordComponentEvidence(
+            component = DiagnosticComponent.MEDIA3_PLAYBACK,
+            label = "Media3 Audio Playback",
+            status = if (verified) ComponentCheckStatus.PASSED else ComponentCheckStatus.DEGRADED,
+            summary = detail,
+        )
+    }
+
+    override fun recordAcquisitionOutcome(verified: Boolean, detail: String) {
+        runtimeManager.recordComponentEvidence(
+            component = DiagnosticComponent.AUTHORIZED_AUDIO_ACQUISITION,
+            label = "Authorized Audio Acquisition",
+            status = if (verified) ComponentCheckStatus.PASSED else ComponentCheckStatus.FAILED,
+            summary = detail,
+        )
+    }
+
+    override fun recordMetadataOutcome(verified: Boolean, detail: String) {
+        runtimeManager.recordComponentEvidence(
+            component = DiagnosticComponent.METADATA_EMBEDDING,
+            label = "Metadata & Artwork Embedding",
+            status = if (verified) ComponentCheckStatus.PASSED else ComponentCheckStatus.DEGRADED,
+            summary = detail,
+        )
+    }
+
+    override fun recordLibraryPublicationOutcome(verified: Boolean, detail: String) {
+        runtimeManager.recordComponentEvidence(
+            component = DiagnosticComponent.OFFLINE_LIBRARY_PUBLICATION,
+            label = "Music/FSX & Offline Library Sync",
+            status = if (verified) ComponentCheckStatus.PASSED else ComponentCheckStatus.FAILED,
+            summary = detail,
+        )
+    }
+
+    override suspend fun probeAudioFile(filePath: String): ProbedMediaInfo? {
+        val paths = runtimeManager.verifiedPaths() ?: return null
+        val ffprobeBin = paths.ffprobeBin ?: return null
+        val file = File(filePath)
+        if (!file.isFile || !file.canRead()) return null
+
+        val out = runtimeManager.subprocessExecutor().run(
+            SubprocessSpec(
+                correlationId = newCorrId("prb"),
+                operationType = ExtractionOperationType.FFMPEG_PROBE,
+                command = listOf(
+                    ffprobeBin.absolutePath,
+                    "-v", "quiet",
+                    "-print_format", "json",
+                    "-show_format",
+                    "-show_streams",
+                    file.absolutePath,
+                ),
+                environment = paths.ffmpegEnvironment,
+                workingDir = file.parentFile,
+                budget = SubprocessTimeoutBudget(
+                    queueWaitTimeoutMs = 5_000L,
+                    coldStartupGraceMs = 5_000L,
+                    inactivityTimeoutMs = 0L,
+                    overallDeadlineMs = 12_000L,
+                    inactivityPolicy = SubprocessInactivityPolicy.DISABLED,
+                ),
+            )
+        )
+        return when (out) {
+            is SubprocessOutcome.Completed -> if (out.exitCode == 0) {
+                YtDlpOutputParser.parseFfprobeJson(out.stdout, file.length())?.also { info ->
+                    runtimeManager.recordComponentEvidence(
+                        component = DiagnosticComponent.FFPROBE_VERIFICATION,
+                        label = "FFprobe Inspection",
+                        status = ComponentCheckStatus.PASSED,
+                        summary = "Verified ${info.audioCodec.uppercase()} in ${info.containerFormat.uppercase()} (${info.bitrateKbps ?: 0}kbps)",
+                    )
+                }
+            } else null
+            else -> null
+        }
+    }
+
+    override suspend fun remuxAudioWithFfmpeg(
+        jobId: String,
+        inputPath: String,
+        outputPath: String,
+    ): FsxResult<Unit> {
+        val paths = when (val ready = prepareVerifiedPaths()) {
+            is FsxResult.Success -> ready.data
+            is FsxResult.Error -> return ready
+            is FsxResult.Loading -> return FsxResult.Error("Runtime initializing.", code = ErrorCode.RUNTIME_NOT_READY)
+        }
+        val ffmpegBin = paths.ffmpegBin ?: return FsxResult.Error(
+            message = "FFmpeg binary is not available on this device.",
+            code = ErrorCode.PROCESSING_FAILED,
+        )
+        val outFile = File(outputPath)
+        val args = buildList {
+            add(ffmpegBin.absolutePath)
+            add("-nostdin")
+            add("-y")
+            add("-i"); add(inputPath)
+            add("-vn"); add("-sn"); add("-dn")
+            add("-c:a"); add("copy")
+            if (outFile.extension.lowercase() in setOf("m4a", "mp4")) {
+                add("-movflags"); add("+faststart")
+            }
+            add("-map_metadata"); add("0")
+            add(outputPath)
+        }
+        val corrId = "rmx_${jobId.take(8)}"
+        val budget = SubprocessTimeoutBudget(
+            queueWaitTimeoutMs = 20_000L,
+            coldStartupGraceMs = 12_000L,
+            inactivityTimeoutMs = 30_000L,
+            overallDeadlineMs = 90_000L,
+            inactivityPolicy = SubprocessInactivityPolicy.OUTPUT_FILE_GROWTH,
+        )
+        return withPermitBounded(ffmpegSemaphore, budget.queueWaitTimeoutMs, "ffmpeg_remux_queue") { queueWaitMs ->
+            val out = runtimeManager.subprocessExecutor().run(
+                SubprocessSpec(
+                    correlationId = corrId,
+                    operationType = ExtractionOperationType.FFMPEG_TRANSCODE,
+                    command = args,
+                    environment = paths.ffmpegEnvironment,
+                    workingDir = outFile.parentFile,
+                    operationKey = jobId,
+                    budget = budget,
+                    redirectErrorStream = true,
+                    progressFile = outFile,
+                ),
+                queueWaitMs = queueWaitMs,
+            )
+            when (out) {
+                is SubprocessOutcome.Completed -> if (out.exitCode == 0 && outFile.exists() && outFile.length() > 512L) {
+                    FsxResult.Success(Unit)
+                } else {
+                    outFile.delete()
+                    FsxResult.Error("FFmpeg remux exited ${out.exitCode}", code = ErrorCode.PROCESSING_FAILED, correlationId = corrId)
+                }
+                is SubprocessOutcome.TimedOut -> {
+                    outFile.delete()
+                    FsxResult.Error("FFmpeg remux timed out (${out.timeoutOrigin}).", code = ErrorCode.TIMEOUT, correlationId = corrId)
+                }
+                is SubprocessOutcome.Cancelled -> {
+                    outFile.delete()
+                    currentCoroutineContext().ensureActive()
+                    FsxResult.Error("FFmpeg remux cancelled.", code = ErrorCode.CANCELLED, correlationId = corrId)
+                }
+                else -> {
+                    outFile.delete()
+                    FsxResult.Error("FFmpeg remux failed cleanly.", code = ErrorCode.PROCESSING_FAILED, correlationId = corrId)
+                }
+            }
+        }
+    }
+
     override fun exportSanitizedDiagnosticsReport(): String =
         runtimeManager.exportSanitizedDiagnosticsReport()
 
@@ -156,7 +317,9 @@ class YoutubeDlExtractionRuntime internal constructor(
         }
 
         return runDeduplicated(inFlightSearches, cacheKey) {
-            executeSearchInternal(cleanQuery, boundedLimit, cacheKey)
+            retryTransientRead { forceIpv4 ->
+                executeSearchInternal(cleanQuery, boundedLimit, cacheKey, forceIpv4)
+            }
         }
     }
 
@@ -164,57 +327,82 @@ class YoutubeDlExtractionRuntime internal constructor(
         cleanQuery: String,
         boundedLimit: Int,
         cacheKey: String,
-    ): FsxResult<List<RemoteTrack>> {
+        forceIpv4: Boolean,
+    ): RetryAttemptResult<List<RemoteTrack>> {
         val paths = when (val ready = prepareVerifiedPaths()) {
             is FsxResult.Success -> ready.data
-            is FsxResult.Error -> return ready
-            is FsxResult.Loading -> return FsxResult.Error("Runtime initializing.", code = ErrorCode.RUNTIME_NOT_READY)
+            is FsxResult.Error -> return RetryAttemptResult(ready)
+            is FsxResult.Loading -> return RetryAttemptResult(FsxResult.Error("Runtime initializing.", code = ErrorCode.RUNTIME_NOT_READY))
         }
 
         if (!runtimeManager.tryEnterActiveOperation()) {
-            return FsxResult.Error("Runtime update in progress; retry momentarily.", code = ErrorCode.RUNTIME_NOT_READY)
+            return RetryAttemptResult(FsxResult.Error("Runtime update in progress; retry momentarily.", code = ErrorCode.RUNTIME_NOT_READY))
         }
         try {
             val corrId = newCorrId("srch")
             val isCold = !runtimeManager.hasWarmPython.get()
             val budget = SubprocessTimeoutBudget(
                 queueWaitTimeoutMs = 8_000L,
-                coldStartupGraceMs = if (isCold) 18_000L else 8_000L,
-                inactivityTimeoutMs = 18_000L,
-                overallDeadlineMs = if (isCold) 42_000L else 28_000L,
+                coldStartupGraceMs = if (isCold) 20_000L else 10_000L,
+                inactivityTimeoutMs = 0L,
+                overallDeadlineMs = if (isCold) 48_000L else 35_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.DISABLED,
             )
 
-            return withPermitBounded(searchSemaphore, budget.queueWaitTimeoutMs, "search_queue") { queueWaitMs ->
-                val cmd = buildList {
-                    add(paths.pythonBin.absolutePath)
-                    add(paths.ytdlpBin.absolutePath)
-                    add("--dump-single-json")
-                    add("--flat-playlist")
-                    add("--no-playlist")
-                    add("--skip-download")
-                    add("--no-update")
-                    add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
-                    add("--socket-timeout"); add("12")
-                    add("ytsearch$boundedLimit:$cleanQuery")
-                }
-                val spec = SubprocessSpec(
-                    correlationId = corrId,
-                    operationType = ExtractionOperationType.SEARCH,
-                    command = cmd,
-                    environment = paths.ytdlpEnvironment,
-                    budget = budget,
-                )
-                val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
-                evaluateTrackListOutcome(
-                    outcome = outcome,
-                    fallbackPlatform = "YouTube",
-                    allowEmptyPlaylistSuccess = true,
-                    onSuccessTracks = { tracks ->
-                        synchronized(searchCache) {
-                            searchCache[cacheKey] = CacheEntry(clockMs() + SEARCH_CACHE_TTL_MS, tracks)
-                        }
-                    },
-                )
+            return RetryAttemptResult(
+                result = withPermitBounded(searchSemaphore, budget.queueWaitTimeoutMs, "search_queue") { queueWaitMs ->
+                    val cmd = buildList {
+                        add(paths.pythonBin.absolutePath)
+                        add(paths.ytdlpBin.absolutePath)
+                        add("--dump-single-json")
+                        add("--flat-playlist")
+                        add("--no-playlist")
+                        add("--skip-download")
+                        add("--no-update")
+                        add("--extractor-retries"); add("2")
+                        if (forceIpv4) add("--force-ipv4")
+                        add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
+                        add("--socket-timeout"); add("15")
+                        add("ytsearch$boundedLimit:$cleanQuery")
+                    }
+                    val spec = SubprocessSpec(
+                        correlationId = corrId,
+                        operationType = ExtractionOperationType.SEARCH,
+                        command = cmd,
+                        environment = paths.ytdlpEnvironment,
+                        workingDir = paths.ytdlpCacheDir,
+                        budget = budget,
+                    )
+                    val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
+                    val res = evaluateTrackListOutcome(
+                        outcome = outcome,
+                        fallbackPlatform = "YouTube",
+                        allowEmptyPlaylistSuccess = true,
+                        onSuccessTracks = { tracks ->
+                            synchronized(searchCache) {
+                                searchCache[cacheKey] = CacheEntry(clockMs() + SEARCH_CACHE_TTL_MS, tracks)
+                            }
+                        },
+                    )
+                    if (res is FsxResult.Error && outcome is SubprocessOutcome.Completed &&
+                        YtDlpOutputParser.isDnsResolutionError(outcome.stderr)
+                    ) {
+                        val netDiag = runCatching {
+                            runtimeManager.collectNetworkAndDnsDiagnostics(
+                                YtDlpOutputParser.extractFailingHostname(outcome.stderr) ?: "www.youtube.com",
+                                runtimeManager.subprocessExecutor(),
+                            )
+                        }.getOrNull()
+                        return@withPermitBounded res.copy(
+                            message = if (netDiag != null) "${res.message} [$netDiag]" else res.message
+                        )
+                    }
+                    res
+                },
+                dnsFailureObserved = false,
+            ).let { attempt ->
+                val msg = (attempt.result as? FsxResult.Error)?.message
+                attempt.copy(dnsFailureObserved = YtDlpOutputParser.isDnsResolutionError(msg))
             }
         } finally {
             runtimeManager.exitActiveOperation()
@@ -233,33 +421,35 @@ class YoutubeDlExtractionRuntime internal constructor(
         }
 
         return runDeduplicated(inFlightInspects, validUrl) {
-            retryTransientRead {
-                executeInspectUrlInternal(validUrl)
+            retryTransientRead { forceIpv4 ->
+                executeInspectUrlInternal(validUrl, forceIpv4)
             }
         }
     }
 
-    private suspend fun executeInspectUrlInternal(validUrl: String): FsxResult<RemoteTrack> {
+    private suspend fun executeInspectUrlInternal(validUrl: String, forceIpv4: Boolean): RetryAttemptResult<RemoteTrack> {
         val paths = when (val ready = prepareVerifiedPaths()) {
             is FsxResult.Success -> ready.data
-            is FsxResult.Error -> return ready
-            is FsxResult.Loading -> return FsxResult.Error("Runtime initializing.", code = ErrorCode.RUNTIME_NOT_READY)
+            is FsxResult.Error -> return RetryAttemptResult(ready)
+            is FsxResult.Loading -> return RetryAttemptResult(FsxResult.Error("Runtime initializing.", code = ErrorCode.RUNTIME_NOT_READY))
         }
 
         if (!runtimeManager.tryEnterActiveOperation()) {
-            return FsxResult.Error("Runtime update in progress; retry momentarily.", code = ErrorCode.RUNTIME_NOT_READY)
+            return RetryAttemptResult(FsxResult.Error("Runtime update in progress; retry momentarily.", code = ErrorCode.RUNTIME_NOT_READY))
         }
         try {
             val corrId = newCorrId("insp")
             val isCold = !runtimeManager.hasWarmPython.get()
             val budget = SubprocessTimeoutBudget(
                 queueWaitTimeoutMs = 10_000L,
-                coldStartupGraceMs = if (isCold) 20_000L else 9_000L,
-                inactivityTimeoutMs = 20_000L,
-                overallDeadlineMs = if (isCold) 45_000L else 30_000L,
+                coldStartupGraceMs = if (isCold) 25_000L else 12_000L,
+                inactivityTimeoutMs = 0L,
+                overallDeadlineMs = if (isCold) 95_000L else 85_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.DISABLED,
             )
 
-            return withPermitBounded(inspectSemaphore, budget.queueWaitTimeoutMs, "inspect_queue") { queueWaitMs ->
+            var dnsFail = false
+            val res = withPermitBounded(inspectSemaphore, budget.queueWaitTimeoutMs, "inspect_queue") { queueWaitMs ->
                 val cmd = buildList {
                     add(paths.pythonBin.absolutePath)
                     add(paths.ytdlpBin.absolutePath)
@@ -267,11 +457,16 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--no-playlist")
                     add("--skip-download")
                     add("--no-update")
+                    add("--extractor-retries"); add("1")
+                    if (forceIpv4) add("--force-ipv4")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
                     paths.quickJsBin?.let { qjs ->
                         add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
                     }
-                    add("--socket-timeout"); add("12")
+                    paths.ffmpegBin?.let { ff ->
+                        add("--ffmpeg-location"); add(ff.absolutePath)
+                    }
+                    add("--socket-timeout"); add("15")
                     add(validUrl)
                 }
                 val spec = SubprocessSpec(
@@ -279,9 +474,18 @@ class YoutubeDlExtractionRuntime internal constructor(
                     operationType = ExtractionOperationType.INSPECT_URL,
                     command = cmd,
                     environment = paths.ytdlpEnvironment,
+                    workingDir = paths.ytdlpCacheDir,
                     budget = budget,
                 )
                 val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
+                val errText = when (outcome) {
+                    is SubprocessOutcome.Completed -> outcome.stderr
+                    is SubprocessOutcome.TimedOut -> outcome.partialStderr
+                    else -> ""
+                }
+                if (YtDlpOutputParser.isDnsResolutionError(errText)) {
+                    dnsFail = true
+                }
                 when (
                     val listRes = evaluateTrackListOutcome(
                         outcome = outcome,
@@ -299,12 +503,29 @@ class YoutubeDlExtractionRuntime internal constructor(
                         synchronized(inspectCache) {
                             inspectCache[validUrl] = CacheEntry(clockMs() + INSPECT_CACHE_TTL_MS, first)
                         }
+                        runtimeManager.recordComponentEvidence(
+                            component = DiagnosticComponent.DETAILED_MEDIA_INSPECTION,
+                            label = "Detailed Media Inspection",
+                            status = if (first.availableFormats.isNotEmpty()) ComponentCheckStatus.PASSED else ComponentCheckStatus.DEGRADED,
+                            summary = "Inspected ${first.availableFormats.size} format(s) via ${if (forceIpv4) "IPv4" else "default"} (${outcome.telemetry.executionDurationMs}ms)",
+                        )
                         FsxResult.Success(first)
                     }
-                    is FsxResult.Error -> listRes
+                    is FsxResult.Error -> {
+                        if (listRes.code != ErrorCode.CANCELLED) {
+                            runtimeManager.recordComponentEvidence(
+                                component = DiagnosticComponent.DETAILED_MEDIA_INSPECTION,
+                                label = "Detailed Media Inspection",
+                                status = ComponentCheckStatus.FAILED,
+                                summary = listRes.message,
+                            )
+                        }
+                        listRes
+                    }
                     is FsxResult.Loading -> FsxResult.Error("Inspection incomplete.", code = ErrorCode.EXTRACTION_FAILED, correlationId = corrId)
                 }
             }
+            return RetryAttemptResult(res, dnsFailureObserved = dnsFail || (res is FsxResult.Error && YtDlpOutputParser.isDnsResolutionError(res.message)))
         } finally {
             runtimeManager.exitActiveOperation()
         }
@@ -337,8 +558,8 @@ class YoutubeDlExtractionRuntime internal constructor(
         }
 
         return runDeduplicated(inFlightStreams, cacheKey) {
-            retryTransientRead {
-                executeResolveStreamInternal(validUrl, canonicalId, preferredFormatId, preferLowBitrate, cacheKey)
+            retryTransientRead { forceIpv4 ->
+                executeResolveStreamInternal(validUrl, canonicalId, preferredFormatId, preferLowBitrate, cacheKey, forceIpv4)
             }
         }
     }
@@ -349,27 +570,30 @@ class YoutubeDlExtractionRuntime internal constructor(
         preferredFormatId: String?,
         preferLowBitrate: Boolean,
         cacheKey: String,
-    ): FsxResult<ExtractedStreamResult> {
+        forceIpv4: Boolean,
+    ): RetryAttemptResult<ExtractedStreamResult> {
         val paths = when (val ready = prepareVerifiedPaths()) {
             is FsxResult.Success -> ready.data
-            is FsxResult.Error -> return ready
-            is FsxResult.Loading -> return FsxResult.Error("Runtime initializing.", code = ErrorCode.RUNTIME_NOT_READY)
+            is FsxResult.Error -> return RetryAttemptResult(ready)
+            is FsxResult.Loading -> return RetryAttemptResult(FsxResult.Error("Runtime initializing.", code = ErrorCode.RUNTIME_NOT_READY))
         }
 
         if (!runtimeManager.tryEnterActiveOperation()) {
-            return FsxResult.Error("Runtime update in progress; retry momentarily.", code = ErrorCode.RUNTIME_NOT_READY)
+            return RetryAttemptResult(FsxResult.Error("Runtime update in progress; retry momentarily.", code = ErrorCode.RUNTIME_NOT_READY))
         }
         try {
             val corrId = newCorrId("strm")
             val isCold = !runtimeManager.hasWarmPython.get()
             val budget = SubprocessTimeoutBudget(
                 queueWaitTimeoutMs = 10_000L,
-                coldStartupGraceMs = if (isCold) 18_000L else 8_000L,
-                inactivityTimeoutMs = 18_000L,
-                overallDeadlineMs = if (isCold) 40_000L else 28_000L,
+                coldStartupGraceMs = if (isCold) 25_000L else 12_000L,
+                inactivityTimeoutMs = 0L,
+                overallDeadlineMs = if (isCold) 95_000L else 85_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.DISABLED,
             )
 
-            return withPermitBounded(streamSemaphore, budget.queueWaitTimeoutMs, "stream_queue") { queueWaitMs ->
+            var dnsFail = false
+            val res = withPermitBounded(streamSemaphore, budget.queueWaitTimeoutMs, "stream_queue") { queueWaitMs ->
                 val cmd = buildList {
                     add(paths.pythonBin.absolutePath)
                     add(paths.ytdlpBin.absolutePath)
@@ -377,11 +601,16 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--no-playlist")
                     add("--skip-download")
                     add("--no-update")
+                    add("--extractor-retries"); add("1")
+                    if (forceIpv4) add("--force-ipv4")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
                     paths.quickJsBin?.let { qjs ->
                         add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
                     }
-                    add("--socket-timeout"); add("12")
+                    paths.ffmpegBin?.let { ff ->
+                        add("--ffmpeg-location"); add(ff.absolutePath)
+                    }
+                    add("--socket-timeout"); add("15")
                     add(validUrl)
                 }
                 val spec = SubprocessSpec(
@@ -389,9 +618,18 @@ class YoutubeDlExtractionRuntime internal constructor(
                     operationType = ExtractionOperationType.RESOLVE_STREAM,
                     command = cmd,
                     environment = paths.ytdlpEnvironment,
+                    workingDir = paths.ytdlpCacheDir,
                     budget = budget,
                 )
                 val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
+                val errText = when (outcome) {
+                    is SubprocessOutcome.Completed -> outcome.stderr
+                    is SubprocessOutcome.TimedOut -> outcome.partialStderr
+                    else -> ""
+                }
+                if (YtDlpOutputParser.isDnsResolutionError(errText)) {
+                    dnsFail = true
+                }
                 when (outcome) {
                     is SubprocessOutcome.Cancelled -> {
                         recordMetric(outcome.telemetry, "cancelled", 0, 0, ErrorCode.CANCELLED, outcome.cancellationOrigin)
@@ -405,6 +643,14 @@ class YoutubeDlExtractionRuntime internal constructor(
                             code = ErrorCode.TIMEOUT,
                             correlationId = corrId,
                         )
+                    }
+                    is SubprocessOutcome.OutputLimitExceeded -> {
+                        recordMetric(outcome.telemetry, "stdout_limit", 0, 0, ErrorCode.PARSE_ERROR, "stdout limit")
+                        FsxResult.Error("Extractor JSON exceeded bounded output limit.", code = ErrorCode.PARSE_ERROR, correlationId = corrId)
+                    }
+                    is SubprocessOutcome.OutputReadFailed -> {
+                        recordMetric(outcome.telemetry, "stdout_read_failed", 0, 0, ErrorCode.PARSE_ERROR, outcome.reason)
+                        FsxResult.Error("Stream resolution output interrupted before EOF (${outcome.reason}).", code = ErrorCode.PARSE_ERROR, correlationId = corrId)
                     }
                     is SubprocessOutcome.SpawnFailed -> {
                         recordMetric(outcome.telemetry, "spawn_failed", 0, 0, ErrorCode.RUNTIME_NOT_READY, outcome.cause.message.orEmpty())
@@ -447,6 +693,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     }
                 }
             }
+            return RetryAttemptResult(res, dnsFailureObserved = dnsFail)
         } finally {
             runtimeManager.exitActiveOperation()
         }
@@ -492,6 +739,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                 coldStartupGraceMs = 25_000L,
                 inactivityTimeoutMs = 45_000L,
                 overallDeadlineMs = 10 * 60_000L,
+                inactivityPolicy = SubprocessInactivityPolicy.PROGRESS_LINES,
             )
 
             return withPermitBounded(downloadSemaphore, budget.queueWaitTimeoutMs, "download_queue") { queueWaitMs ->
@@ -512,6 +760,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     add("--continue")
                     add("--newline")
                     add("--no-update")
+                    add("--extractor-retries"); add("2")
                     add("--cache-dir"); add(paths.ytdlpCacheDir.absolutePath)
                     paths.quickJsBin?.let { qjs ->
                         add("--js-runtimes"); add("quickjs:${qjs.absolutePath}")
@@ -566,6 +815,7 @@ class YoutubeDlExtractionRuntime internal constructor(
                     operationType = ExtractionOperationType.DOWNLOAD,
                     command = cmd,
                     environment = paths.ytdlpEnvironment,
+                    workingDir = stagingDir,
                     operationKey = jobId,
                     budget = budget,
                     redirectErrorStream = false,
@@ -574,6 +824,10 @@ class YoutubeDlExtractionRuntime internal constructor(
                         if (errLine.startsWith("[download]")) {
                             lineHandler(errLine)
                         }
+                    },
+                    progressPredicate = { line ->
+                        line.startsWith("[download]") &&
+                            YtDlpOutputParser.parseProgressLine(line, -1f, -1L) != null
                     },
                 )
 
@@ -591,6 +845,14 @@ class YoutubeDlExtractionRuntime internal constructor(
                             code = ErrorCode.TIMEOUT,
                             correlationId = corrId,
                         )
+                    }
+                    is SubprocessOutcome.OutputLimitExceeded -> {
+                        recordMetric(outcome.telemetry, "output_limit", 0, 0, ErrorCode.EXTRACTION_FAILED, "stdout limit")
+                        FsxResult.Error("Download log output exceeded bounded limit.", code = ErrorCode.EXTRACTION_FAILED, correlationId = corrId)
+                    }
+                    is SubprocessOutcome.OutputReadFailed -> {
+                        recordMetric(outcome.telemetry, "output_read_failed", 0, 0, ErrorCode.EXTRACTION_FAILED, outcome.reason)
+                        FsxResult.Error("Download output pipe interrupted (${outcome.reason}).", code = ErrorCode.EXTRACTION_FAILED, correlationId = corrId)
                     }
                     is SubprocessOutcome.SpawnFailed -> {
                         recordMetric(outcome.telemetry, "spawn_failed", 0, 0, ErrorCode.RUNTIME_NOT_READY, outcome.cause.message.orEmpty())
@@ -678,6 +940,7 @@ class YoutubeDlExtractionRuntime internal constructor(
             coldStartupGraceMs = 15_000L,
             inactivityTimeoutMs = 45_000L,
             overallDeadlineMs = 180_000L,
+            inactivityPolicy = SubprocessInactivityPolicy.OUTPUT_FILE_GROWTH,
         )
 
         return withPermitBounded(ffmpegSemaphore, budget.queueWaitTimeoutMs, "ffmpeg_queue") { queueWaitMs ->
@@ -711,22 +974,30 @@ class YoutubeDlExtractionRuntime internal constructor(
                 add(outputPath)
             }
 
+            val outFile = File(outputPath)
             val spec = SubprocessSpec(
                 correlationId = corrId,
                 operationType = ExtractionOperationType.FFMPEG_TRANSCODE,
                 command = args,
                 environment = paths.ffmpegEnvironment,
+                workingDir = outFile.parentFile,
                 operationKey = jobId,
                 budget = budget,
                 redirectErrorStream = true,
+                progressFile = outFile,
             )
 
             val outcome = runtimeManager.subprocessExecutor().run(spec, queueWaitMs)
-            val outFile = File(outputPath)
             when (outcome) {
                 is SubprocessOutcome.Completed -> {
                     if (outcome.exitCode == 0 && outFile.exists() && outFile.length() > 512L) {
                         recordMetric(outcome.telemetry, "ffmpeg_ok", 1, 1, null, "Transcoded -> $targetExtension")
+                        runtimeManager.recordComponentEvidence(
+                            component = DiagnosticComponent.FFMPEG_PROCESSING,
+                            label = "FFmpeg Processing",
+                            status = ComponentCheckStatus.PASSED,
+                            summary = "Transcoded -> ${targetExtension.uppercase()} (${outcome.telemetry.executionDurationMs}ms)",
+                        )
                         FsxResult.Success(Unit)
                     } else {
                         outFile.delete()
@@ -745,6 +1016,11 @@ class YoutubeDlExtractionRuntime internal constructor(
                     recordMetric(outcome.telemetry, "ffmpeg_cancel", 0, 0, ErrorCode.CANCELLED, outcome.cancellationOrigin)
                     currentCoroutineContext().ensureActive()
                     FsxResult.Error("FFmpeg transcode cancelled.", code = ErrorCode.CANCELLED, correlationId = corrId)
+                }
+                is SubprocessOutcome.OutputLimitExceeded, is SubprocessOutcome.OutputReadFailed -> {
+                    outFile.delete()
+                    recordMetric(outcome.telemetry, "ffmpeg_io", 0, 0, ErrorCode.PROCESSING_FAILED, "FFmpeg output interrupted")
+                    FsxResult.Error("FFmpeg output could not be captured cleanly.", code = ErrorCode.PROCESSING_FAILED, correlationId = corrId)
                 }
                 is SubprocessOutcome.SpawnFailed -> {
                     outFile.delete()
@@ -830,21 +1106,32 @@ class YoutubeDlExtractionRuntime internal constructor(
         }
     }
 
+    private data class RetryAttemptResult<T>(
+        val result: FsxResult<T>,
+        val dnsFailureObserved: Boolean = false,
+    )
+
     private suspend fun <T> retryTransientRead(
         maxRetries: Int = 1,
-        block: suspend () -> FsxResult<T>,
+        block: suspend (forceIpv4: Boolean) -> RetryAttemptResult<T>,
     ): FsxResult<T> {
         var attempt = 0
+        var useIpv4 = false
         while (true) {
             currentCoroutineContext().ensureActive()
-            val res = block()
+            val attemptRes = block(useIpv4)
+            val res = attemptRes.result
             if (res !is FsxResult.Error || attempt >= maxRetries) return res
             val retryable = res.code == ErrorCode.TIMEOUT || res.code == ErrorCode.NETWORK_ERROR
             if (!retryable) return res
+            if (attemptRes.dnsFailureObserved && !useIpv4 && runtimeManager.isNetworkValidated()) {
+                useIpv4 = true
+                Timber.d("DNS failure detected on validated network; retrying with --force-ipv4")
+            }
             attempt++
             val jitterMs = Random.nextLong(100L, 350L)
             val backoffMs = (350L * (1 shl (attempt - 1))) + jitterMs
-            Timber.d("Retrying transient extraction error (${res.code}) after ${backoffMs}ms (attempt $attempt)")
+            Timber.d("Retrying transient extraction error (${res.code}, ipv4=$useIpv4) after ${backoffMs}ms (attempt $attempt)")
             delay(backoffMs)
         }
     }
@@ -862,10 +1149,34 @@ class YoutubeDlExtractionRuntime internal constructor(
                 FsxResult.Error("Extraction cancelled.", code = ErrorCode.CANCELLED, correlationId = corrId)
             }
             is SubprocessOutcome.TimedOut -> {
-                recordMetric(outcome.telemetry, "timeout", 0, 0, ErrorCode.TIMEOUT, outcome.timeoutOrigin)
+                val stderrTail = outcome.telemetry.sanitizedStderrTail
+                recordMetric(
+                    outcome.telemetry,
+                    "timeout",
+                    0,
+                    0,
+                    ErrorCode.TIMEOUT,
+                    "${outcome.timeoutOrigin}${if (stderrTail.isNotBlank()) " | $stderrTail" else ""}",
+                )
                 FsxResult.Error(
                     message = "Extractor timed out (${outcome.timeoutOrigin}).",
                     code = ErrorCode.TIMEOUT,
+                    correlationId = corrId,
+                )
+            }
+            is SubprocessOutcome.OutputLimitExceeded -> {
+                recordMetric(outcome.telemetry, "stdout_limit", 0, 0, ErrorCode.PARSE_ERROR, "stdout limit")
+                FsxResult.Error(
+                    message = "Extractor output exceeded safe size limit.",
+                    code = ErrorCode.PARSE_ERROR,
+                    correlationId = corrId,
+                )
+            }
+            is SubprocessOutcome.OutputReadFailed -> {
+                recordMetric(outcome.telemetry, "stdout_read_failed", 0, 0, ErrorCode.PARSE_ERROR, outcome.reason)
+                FsxResult.Error(
+                    message = "Extractor output was interrupted before EOF (${outcome.reason}).",
+                    code = ErrorCode.PARSE_ERROR,
                     correlationId = corrId,
                 )
             }
@@ -999,12 +1310,20 @@ class YoutubeDlExtractionRuntime internal constructor(
             timeoutOrigin = telemetry.timeoutOrigin,
             outcomeCode = outcomeCode,
             summary = ManagedSubprocessRunner.sanitizeForLogs(summary),
+            stdoutComplete = telemetry.stdoutComplete,
+            stderrComplete = telemetry.stderrComplete,
+            stdoutTruncated = telemetry.stdoutTruncated,
+            stderrTruncated = telemetry.stderrTruncated,
+            boundedStderrTail = ManagedSubprocessRunner.sanitizeForLogs(telemetry.sanitizedStderrTail),
         )
         runtimeManager.recordInvocationMetric(metric)
         Timber.d(
             "[${metric.correlationId}/${metric.processId}] ${metric.operationType} " +
                 "q=${metric.queueWaitMs}ms exec=${metric.executionDurationMs}ms exit=${metric.exitCode} " +
-                "parser=$parserOutcome cand=$filteredCount/$rawCount code=${metric.outcomeCode ?: "OK"}"
+                "parser=$parserOutcome cand=$filteredCount/$rawCount code=${metric.outcomeCode ?: "OK"}" +
+                if (metric.outcomeCode != null && metric.boundedStderrTail.isNotBlank()) {
+                    " stderr=${metric.boundedStderrTail.replace('\n', ' ').take(220)}"
+                } else ""
         )
     }
 

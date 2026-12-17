@@ -588,8 +588,14 @@ class DownloadWorker(
 
         val downloaded = when (extResult) {
             is FsxResult.Success -> extResult.data
-            is FsxResult.Error -> throw DownloadWorkerException(extResult.code, extResult.message, extResult.retryAfterSeconds)
-            is FsxResult.Loading -> throw DownloadWorkerException(ErrorCode.EXTRACTION_FAILED, "Extraction incomplete")
+            is FsxResult.Error -> {
+                extractionAdapter.recordAcquisitionOutcome(false, extResult.message)
+                throw DownloadWorkerException(extResult.code, extResult.message, extResult.retryAfterSeconds)
+            }
+            is FsxResult.Loading -> {
+                extractionAdapter.recordAcquisitionOutcome(false, "Extraction incomplete")
+                throw DownloadWorkerException(ErrorCode.EXTRACTION_FAILED, "Extraction incomplete")
+            }
         }
 
         val extractedFile = File(downloaded.outputFilePath)
@@ -866,7 +872,24 @@ class DownloadWorker(
             androidContext = applicationContext,
         )
         if (!inspectedBeforeProcess.technical.isPlayableStream) {
+            if (job.provider == "EXTRACTOR") {
+                extractionAdapter?.recordAcquisitionOutcome(false, "Downloaded file has no valid decodable audio stream")
+            }
             throw DownloadWorkerException(ErrorCode.CORRUPT_MEDIA, "Downloaded file has no valid decodable audio stream.")
+        }
+        val preProbe = extractionAdapter?.probeAudioFile(audioFile.absolutePath)
+        val preHasAudio = preProbe?.audioCodec?.isNotBlank() ?: true
+        if (preProbe != null && !preHasAudio) {
+            if (job.provider == "EXTRACTOR") {
+                extractionAdapter.recordAcquisitionOutcome(false, "FFprobe found no audio stream in downloaded file")
+            }
+            throw DownloadWorkerException(ErrorCode.CORRUPT_MEDIA, "FFprobe verification found no valid audio stream.")
+        }
+        if (job.provider == "EXTRACTOR") {
+            extractionAdapter?.recordAcquisitionOutcome(
+                verified = true,
+                detail = "Verified ${validatedFormat.extension.uppercase()} stream (${audioFile.length() / 1024L} KB, ${preProbe?.audioCodec ?: inspectedBeforeProcess.technical.codec ?: "audio"})",
+            )
         }
 
         val rawSha256 = AudioMetadataEngine.computeSha256(audioFile)
@@ -895,6 +918,12 @@ class DownloadWorker(
                     adapter.transcodeAudioWithFfmpeg(jobId, input.absolutePath, output.absolutePath, ext, br)
                 }
             }
+        val ffmpegRemuxBridge: (suspend (File, File, String) -> FsxResult<Unit>)? =
+            extractionAdapter?.let { adapter ->
+                { input, output, _ ->
+                    adapter.remuxAudioWithFfmpeg(jobId, input.absolutePath, output.absolutePath)
+                }
+            }
 
         val processedOutcome = when (
             val procRes = AudioProcessingEngine.processAudio(
@@ -905,6 +934,7 @@ class DownloadWorker(
                 mode = procMode,
                 androidContext = applicationContext,
                 ffmpegTranscoder = ffmpegBridge,
+                ffmpegRemuxer = ffmpegRemuxBridge,
             )
         ) {
             is FsxResult.Success -> procRes.data
@@ -918,6 +948,14 @@ class DownloadWorker(
         }
         val finalExtension = processedOutcome.outputExtension
         val finalMimeType = processedOutcome.outputMimeType
+        val postProbe = extractionAdapter?.probeAudioFile(workAudioFile.absolutePath)
+        val postHasAudio = postProbe?.audioCodec?.isNotBlank() ?: true
+        if (postProbe != null && (!postHasAudio || (finalExtension in setOf("mp3", "m4a", "opus", "ogg", "flac") && postProbe.hasVideoStream))) {
+            throw DownloadWorkerException(
+                ErrorCode.CORRUPT_MEDIA,
+                "Processed audio failed FFprobe validation (audio=$postHasAudio, video=${postProbe.hasVideoStream}).",
+            )
+        }
         jobDao.updateProcessingResult(jobId, processedOutcome.processingSummary, finalExtension, finalMimeType)
 
         // EMBEDDING_METADATA stage
@@ -975,6 +1013,16 @@ class DownloadWorker(
             formatHint = finalExtension,
             androidContext = applicationContext,
         )
+        if (embedTags) {
+            extractionAdapter?.recordMetadataOutcome(
+                verified = !metadataIncomplete,
+                detail = if (metadataIncomplete) {
+                    "Preserved $finalExtension audio; tag/artwork round-trip incomplete"
+                } else {
+                    "Verified ${finalExtension.uppercase()} tags${if (mergedTags.artwork != null) " + artwork" else ""} round-trip"
+                },
+            )
+        }
         val finalSha256 = AudioMetadataEngine.computeSha256(workAudioFile)
         val offlineArtFile = (mergedTags.artwork ?: finalInspected.tags.artwork)?.let { art ->
             AudioMetadataEngine.saveArtworkToBoundedCache(
@@ -1071,6 +1119,11 @@ class DownloadWorker(
                 sha256 = finalSha256,
             )
         }
+        extractionAdapter?.recordLibraryPublicationOutcome(
+            verified = true,
+            detail = "Published ${publication.displayPath} (${publication.byteSize / 1024L} KB)" +
+                if (autoLibrarySync) " & synced offline library" else "",
+        )
 
         jobDao.updateStatus(
             id = jobId,

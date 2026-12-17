@@ -191,4 +191,57 @@ class YtDlpOutputParserTest {
         assertThat(stream!!.httpHeaders["User-Agent"]).isEqualTo("FSX-Test/1.0")
         assertThat(stream.httpHeaders["Referer"]).isEqualTo("https://example.org/")
     }
+
+    @Test
+    fun `classifies Python Errno 7 DNS failure and extracts failing hostname distinct from TLS`() {
+        val dnsStderr = "ERROR: [youtube] ruposh: Unable to download API page: <urlopen error [Errno 7] No address associated with hostname> (caused by URLError(gaierror(7, 'No address associated with hostname')))"
+        assertThat(YtDlpOutputParser.isDnsResolutionError(dnsStderr)).isTrue()
+        val (dnsCode, dnsMsg) = YtDlpOutputParser.classifyYtDlpError(dnsStderr, 1)
+        assertThat(dnsCode).isEqualTo(ErrorCode.NETWORK_ERROR)
+        assertThat(dnsMsg).contains("DNS lookup failed")
+
+        val hostStderr = "ERROR: Failed to resolve 'music.youtube.com' ([Errno 7] No address associated with hostname)"
+        assertThat(YtDlpOutputParser.isDnsResolutionError(hostStderr)).isTrue()
+        assertThat(YtDlpOutputParser.extractFailingHostname(hostStderr)).isEqualTo("music.youtube.com")
+
+        val tlsStderr = "ERROR: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate"
+        assertThat(YtDlpOutputParser.isDnsResolutionError(tlsStderr)).isFalse()
+        val (tlsCode, tlsMsg) = YtDlpOutputParser.classifyYtDlpError(tlsStderr, 1)
+        assertThat(tlsCode).isEqualTo(ErrorCode.NETWORK_ERROR)
+        assertThat(tlsMsg).contains("TLS certificate validation failed")
+    }
+
+    @Test
+    fun `parseFfprobeJson distinguishes attached artwork from real video streams`() {
+        val m4aWithCoverJson = """
+            {
+              "streams": [
+                {"codec_type":"audio","codec_name":"aac","sample_rate":"44100","channels":2,"bit_rate":"128000"},
+                {"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}}
+              ],
+              "format": {"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"214.5","size":"3456789","bit_rate":"129100"}
+            }
+        """.trimIndent()
+        val probedM4a = YtDlpOutputParser.parseFfprobeJson(m4aWithCoverJson, 3456789L)
+        assertThat(probedM4a).isNotNull()
+        assertThat(probedM4a!!.audioCodec).isEqualTo("aac")
+        assertThat(probedM4a.hasVideoStream).isFalse()
+        assertThat(probedM4a.sampleRateHz).isEqualTo(44100)
+        assertThat(probedM4a.channelCount).isEqualTo(2)
+        assertThat(probedM4a.bitrateKbps).isEqualTo(128)
+
+        val mp4VideoJson = """
+            {
+              "streams": [
+                {"codec_type":"video","codec_name":"h264","disposition":{"attached_pic":0}},
+                {"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2,"bit_rate":"192000"}
+              ],
+              "format": {"format_name":"mov,mp4,m4a","duration":"120.0","size":"9000000"}
+            }
+        """.trimIndent()
+        val probedVideo = YtDlpOutputParser.parseFfprobeJson(mp4VideoJson, 9000000L)
+        assertThat(probedVideo).isNotNull()
+        assertThat(probedVideo!!.hasVideoStream).isTrue()
+        assertThat(probedVideo.audioCodec).isEqualTo("aac")
+    }
 }

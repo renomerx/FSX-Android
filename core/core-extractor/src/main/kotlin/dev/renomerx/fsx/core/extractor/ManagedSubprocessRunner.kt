@@ -45,11 +45,21 @@ enum class ExtractionOperationType(val shortCode: String) {
     VERSION_CHECK("ver"),
 }
 
+enum class SubprocessInactivityPolicy {
+    /** Do not kill processes for stdout/stderr silence; rely on socket timeouts + hard overall deadline. */
+    DISABLED,
+    /** Reset inactivity timer whenever a line matches [SubprocessSpec.progressPredicate]. */
+    PROGRESS_LINES,
+    /** Reset inactivity timer whenever [SubprocessSpec.progressFile] size/mtime advances. */
+    OUTPUT_FILE_GROWTH,
+}
+
 data class SubprocessTimeoutBudget(
     val queueWaitTimeoutMs: Long,
     val coldStartupGraceMs: Long,
     val inactivityTimeoutMs: Long,
     val overallDeadlineMs: Long,
+    val inactivityPolicy: SubprocessInactivityPolicy = SubprocessInactivityPolicy.DISABLED,
 )
 
 data class SubprocessSpec(
@@ -63,13 +73,16 @@ data class SubprocessSpec(
         queueWaitTimeoutMs = 10_000L,
         coldStartupGraceMs = 15_000L,
         inactivityTimeoutMs = 20_000L,
-        overallDeadlineMs = 38_000L,
+        overallDeadlineMs = 45_000L,
+        inactivityPolicy = SubprocessInactivityPolicy.DISABLED,
     ),
     val maxStdoutBytes: Int = 8 * 1024 * 1024,
     val maxStderrBytes: Int = 256 * 1024,
     val redirectErrorStream: Boolean = false,
     val onStdoutLine: ((String) -> Unit)? = null,
     val onStderrLine: ((String) -> Unit)? = null,
+    val progressPredicate: ((String) -> Boolean)? = null,
+    val progressFile: File? = null,
 )
 
 data class SubprocessTelemetry(
@@ -85,6 +98,8 @@ data class SubprocessTelemetry(
     val stderrBytes: Int,
     val stdoutTruncated: Boolean,
     val stderrTruncated: Boolean,
+    val stdoutComplete: Boolean = true,
+    val stderrComplete: Boolean = true,
     val cancellationOrigin: String? = null,
     val timeoutOrigin: String? = null,
     val sanitizedStdoutTail: String = "",
@@ -115,6 +130,21 @@ sealed interface SubprocessOutcome {
         override val telemetry: SubprocessTelemetry,
     ) : SubprocessOutcome
 
+    data class OutputLimitExceeded(
+        val streamName: String,
+        val maxBytes: Int,
+        val partialStderr: String,
+        override val telemetry: SubprocessTelemetry,
+    ) : SubprocessOutcome
+
+    data class OutputReadFailed(
+        val streamName: String,
+        val reason: String,
+        val partialStdout: String,
+        val partialStderr: String,
+        override val telemetry: SubprocessTelemetry,
+    ) : SubprocessOutcome
+
     data class SpawnFailed(
         val cause: Throwable,
         override val telemetry: SubprocessTelemetry,
@@ -139,8 +169,9 @@ interface SubprocessExecutor {
  * concurrent buffered stream draining, idempotent process termination, separated cancellation
  * vs timeout handling, and strict cleanup before returning.
  */
-class ManagedSubprocessRunner(
+class ManagedSubprocessRunner internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val watchdogIntervalMs: Long = 250L,
     private val processFactory: (SubprocessSpec) -> Process = { spec ->
         ProcessBuilder(spec.command).apply {
             spec.workingDir?.let { directory(it) }
@@ -152,16 +183,28 @@ class ManagedSubprocessRunner(
     },
 ) : SubprocessExecutor {
 
+    constructor(
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        processFactory: (SubprocessSpec) -> Process,
+    ) : this(
+        ioDispatcher = ioDispatcher,
+        watchdogIntervalMs = 250L,
+        processFactory = processFactory,
+    )
+
     private class ManagedHandle(
         val processId: String,
         val operationType: ExtractionOperationType,
         val operationKey: String?,
         val process: Process,
         val startedNano: Long,
-        val lastActivityNano: AtomicLong = AtomicLong(startedNano),
+        val lastProgressNano: AtomicLong = AtomicLong(startedNano),
+        val processExited: AtomicBoolean = AtomicBoolean(false),
         val terminated: AtomicBoolean = AtomicBoolean(false),
         val cancelOrigin: AtomicReference<String?> = AtomicReference(null),
         val timeoutOrigin: AtomicReference<String?> = AtomicReference(null),
+        val lastObservedFileSize: AtomicLong = AtomicLong(-1L),
+        val lastObservedFileMtime: AtomicLong = AtomicLong(-1L),
     )
 
     private val sequence = AtomicLong(0L)
@@ -254,6 +297,9 @@ class ManagedSubprocessRunner(
                         keepTailOnly = false,
                         handle = handle,
                         onLine = spec.onStdoutLine,
+                        progressPredicate = if (spec.budget.inactivityPolicy == SubprocessInactivityPolicy.PROGRESS_LINES) {
+                            spec.progressPredicate
+                        } else null,
                         target = stdoutDrain,
                     )
                 }
@@ -265,35 +311,60 @@ class ManagedSubprocessRunner(
                             keepTailOnly = true,
                             handle = handle,
                             onLine = spec.onStderrLine,
+                            progressPredicate = if (spec.budget.inactivityPolicy == SubprocessInactivityPolicy.PROGRESS_LINES) {
+                                spec.progressPredicate
+                            } else null,
                             target = stderrDrain,
                         )
                     }
+                } else {
+                    stderrDrain.eofReached.set(true)
                 }
 
+                val pollMs = watchdogIntervalMs.coerceIn(25L, 500L)
                 watchdogFuture = watchdogExecutor.scheduleAtFixedRate(
                     {
-                        if (handle.terminated.get()) return@scheduleAtFixedRate
+                        if (handle.terminated.get() || handle.processExited.get() || !isProcessAlive(process)) {
+                            return@scheduleAtFixedRate
+                        }
                         val now = System.nanoTime()
                         val elapsedMs = (now - handle.startedNano) / 1_000_000L
-                        val idleMs = (now - handle.lastActivityNano.get()) / 1_000_000L
+
+                        if (spec.budget.inactivityPolicy == SubprocessInactivityPolicy.OUTPUT_FILE_GROWTH) {
+                            spec.progressFile?.let { f ->
+                                if (f.exists()) {
+                                    val len = f.length()
+                                    val mtime = f.lastModified()
+                                    val prevLen = handle.lastObservedFileSize.getAndSet(len)
+                                    val prevMtime = handle.lastObservedFileMtime.getAndSet(mtime)
+                                    if (len > prevLen || mtime > prevMtime) {
+                                        handle.lastProgressNano.set(now)
+                                    }
+                                }
+                            }
+                        }
+
                         if (elapsedMs >= spec.budget.overallDeadlineMs) {
                             terminateHandleIdempotently(
                                 handle = handle,
                                 reason = "overall_deadline_${spec.budget.overallDeadlineMs}ms",
                                 isTimeout = true,
                             )
-                        } else if (elapsedMs >= spec.budget.coldStartupGraceMs &&
-                            idleMs >= spec.budget.inactivityTimeoutMs
-                        ) {
-                            terminateHandleIdempotently(
-                                handle = handle,
-                                reason = "inactivity_${spec.budget.inactivityTimeoutMs}ms",
-                                isTimeout = true,
-                            )
+                        } else if (spec.budget.inactivityPolicy != SubprocessInactivityPolicy.DISABLED) {
+                            val idleMs = (now - handle.lastProgressNano.get()) / 1_000_000L
+                            if (elapsedMs >= spec.budget.coldStartupGraceMs &&
+                                idleMs >= spec.budget.inactivityTimeoutMs
+                            ) {
+                                terminateHandleIdempotently(
+                                    handle = handle,
+                                    reason = "inactivity_${spec.budget.inactivityTimeoutMs}ms",
+                                    isTimeout = true,
+                                )
+                            }
                         }
                     },
-                    250L,
-                    250L,
+                    pollMs,
+                    pollMs,
                     TimeUnit.MILLISECONDS,
                 )
 
@@ -308,13 +379,25 @@ class ManagedSubprocessRunner(
                     waiterFuture = waiterExecutor.submit {
                         try {
                             val code = process.waitFor()
-                            runCatching { stdoutFuture.get(2_000L, TimeUnit.MILLISECONDS) }
-                            runCatching { stderrFuture?.get(2_000L, TimeUnit.MILLISECONDS) }
+                            // Mark natural exit BEFORE awaiting stream drain so watchdog cannot
+                            // overwrite a naturally completed process while large pipes finish flushing.
+                            handle.processExited.set(true)
+                            watchdogFuture?.cancel(false)
+
+                            val elapsedSinceSpawnMs = (System.nanoTime() - spawnDoneNano) / 1_000_000L
+                            val drainBudgetMs = (spec.budget.overallDeadlineMs - elapsedSinceSpawnMs)
+                                .coerceIn(3_000L, 15_000L)
+                            runCatching { stdoutFuture.get(drainBudgetMs, TimeUnit.MILLISECONDS) }
+                                .onFailure { err -> stdoutDrain.readError.compareAndSet(null, err) }
+                            runCatching { stderrFuture?.get(2_500L, TimeUnit.MILLISECONDS) }
+                                .onFailure { err -> stderrDrain.readError.compareAndSet(null, err) }
+
                             if (cont.isActive) cont.resume(code)
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
                             if (cont.isActive) cont.resume(null)
-                        } catch (_: Throwable) {
+                        } catch (t: Throwable) {
+                            stdoutDrain.readError.compareAndSet(null, t)
                             if (cont.isActive) cont.resume(null)
                         }
                     }
@@ -325,6 +408,8 @@ class ManagedSubprocessRunner(
                 val stderrText = stderrDrain.snapshotText()
                 val timeoutOrigin = handle.timeoutOrigin.get()
                 val cancelOrigin = handle.cancelOrigin.get()
+                val stdoutOk = stdoutDrain.eofReached.get() && stdoutDrain.readError.get() == null
+                val stderrOk = stderrDrain.eofReached.get() && stderrDrain.readError.get() == null
 
                 val telemetry = SubprocessTelemetry(
                     correlationId = spec.correlationId,
@@ -339,6 +424,8 @@ class ManagedSubprocessRunner(
                     stderrBytes = stderrDrain.totalBytes.get(),
                     stdoutTruncated = stdoutDrain.truncated.get(),
                     stderrTruncated = stderrDrain.truncated.get(),
+                    stdoutComplete = stdoutOk,
+                    stderrComplete = stderrOk,
                     cancellationOrigin = cancelOrigin,
                     timeoutOrigin = timeoutOrigin,
                     sanitizedStdoutTail = sanitizeForLogs(stdoutText.takeLast(512)),
@@ -354,6 +441,19 @@ class ManagedSubprocessRunner(
                     )
                     cancelOrigin != null -> SubprocessOutcome.Cancelled(
                         cancellationOrigin = cancelOrigin,
+                        partialStdout = stdoutText,
+                        partialStderr = stderrText,
+                        telemetry = telemetry,
+                    )
+                    stdoutDrain.truncated.get() -> SubprocessOutcome.OutputLimitExceeded(
+                        streamName = "stdout",
+                        maxBytes = spec.maxStdoutBytes,
+                        partialStderr = stderrText,
+                        telemetry = telemetry,
+                    )
+                    stdoutDrain.readError.get() != null || !stdoutDrain.eofReached.get() -> SubprocessOutcome.OutputReadFailed(
+                        streamName = "stdout",
+                        reason = stdoutDrain.readError.get()?.message ?: "stdout pipe closed before EOF",
                         partialStdout = stdoutText,
                         partialStderr = stderrText,
                         telemetry = telemetry,
@@ -433,6 +533,7 @@ class ManagedSubprocessRunner(
         reason: String,
         isTimeout: Boolean,
     ) {
+        if (isTimeout && handle.processExited.get()) return
         if (!handle.terminated.compareAndSet(false, true)) return
         if (isTimeout) {
             handle.timeoutOrigin.compareAndSet(null, reason)
@@ -458,6 +559,7 @@ class ManagedSubprocessRunner(
         keepTailOnly: Boolean,
         handle: ManagedHandle,
         onLine: ((String) -> Unit)?,
+        progressPredicate: ((String) -> Boolean)?,
         target: DrainResult,
     ) {
         try {
@@ -466,20 +568,25 @@ class ManagedSubprocessRunner(
                 val charBuf = CharArray(8_192)
                 while (true) {
                     val read = reader.read(charBuf)
-                    if (read < 0) break
+                    if (read < 0) {
+                        target.eofReached.set(true)
+                        break
+                    }
                     if (read == 0) continue
-                    handle.lastActivityNano.set(System.nanoTime())
                     target.totalBytes.addAndGet(read)
 
                     for (i in 0 until read) {
                         val ch = charBuf[i]
                         target.appendChar(ch, maxBytes, keepTailOnly)
-                        if (onLine != null) {
+                        if (onLine != null || progressPredicate != null) {
                             if (ch == '\n' || ch == '\r') {
                                 if (lineBuf.isNotEmpty()) {
                                     val line = lineBuf.toString()
                                     lineBuf.setLength(0)
-                                    runCatching { onLine(line) }
+                                    if (progressPredicate?.invoke(line) == true) {
+                                        handle.lastProgressNano.set(System.nanoTime())
+                                    }
+                                    if (onLine != null) runCatching { onLine(line) }
                                 }
                             } else {
                                 if (lineBuf.length < 4096) lineBuf.append(ch)
@@ -487,16 +594,23 @@ class ManagedSubprocessRunner(
                         }
                     }
                 }
-                if (onLine != null && lineBuf.isNotEmpty()) {
-                    runCatching { onLine(lineBuf.toString()) }
+                if (lineBuf.isNotEmpty()) {
+                    val tailLine = lineBuf.toString()
+                    if (progressPredicate?.invoke(tailLine) == true) {
+                        handle.lastProgressNano.set(System.nanoTime())
+                    }
+                    if (onLine != null) runCatching { onLine(tailLine) }
                 }
             }
         } catch (ioe: IOException) {
             if (!handle.terminated.get()) {
+                target.readError.compareAndSet(null, ioe)
                 Timber.w(ioe, "[${handle.processId}] Unexpected subprocess stream read error")
             }
-        } catch (_: Throwable) {
-            // Ignore secondary exceptions during shutdown
+        } catch (t: Throwable) {
+            if (!handle.terminated.get()) {
+                target.readError.compareAndSet(null, t)
+            }
         }
     }
 
@@ -504,6 +618,8 @@ class ManagedSubprocessRunner(
         private val sb = StringBuilder()
         val totalBytes = AtomicInteger(0)
         val truncated = AtomicBoolean(false)
+        val eofReached = AtomicBoolean(false)
+        val readError = AtomicReference<Throwable?>(null)
 
         @Synchronized
         fun appendChar(ch: Char, maxBytes: Int, keepTailOnly: Boolean) {

@@ -68,11 +68,15 @@ enum class ExtractionStage(val label: String) {
     IDENTIFYING_RECORDING("Identifying Recording…"),
     SEARCHING_SOURCES("Searching Supported Sources…"),
     VERIFYING_MATCH("Verifying Match…"),
+    INSPECTING_MEDIA("Inspecting Media…"),
+    RESOLVING_STREAM("Resolving Stream…"),
     RESOLVING_MEDIA("Resolving Media…"),
     READY_TO_PLAY("Ready to Play"),
     DOWNLOADING("Downloading…"),
     PROCESSING_AUDIO("Processing Audio…"),
+    EMBEDDING_METADATA("Embedding Metadata…"),
     SAVING("Saving…"),
+    COMPLETED("Completed"),
     FAILED("Extraction Failed"),
 }
 
@@ -609,7 +613,7 @@ class DiscoveryViewModel internal constructor(
 
             _uiState.update {
                 it.copy(
-                    extractionStage = if (needsCandidateInspection) ExtractionStage.RESOLVING_MEDIA else it.extractionStage,
+                    extractionStage = if (needsCandidateInspection) ExtractionStage.INSPECTING_MEDIA else it.extractionStage,
                     trackDetails = TrackDetailsState(
                         track = track,
                         selectedFormat = track.availableFormats.firstOrNull(),
@@ -711,7 +715,14 @@ class DiscoveryViewModel internal constructor(
     }
 
     fun closeTrackDetails() {
-        _uiState.update { it.copy(trackDetails = null) }
+        _uiState.update {
+            val nextStage = if (it.extractionStage == ExtractionStage.INSPECTING_MEDIA ||
+                it.extractionStage == ExtractionStage.RESOLVING_MEDIA ||
+                it.extractionStage == ExtractionStage.RESOLVING_STREAM ||
+                it.extractionStage == ExtractionStage.SEARCHING_SOURCES
+            ) ExtractionStage.IDLE else it.extractionStage
+            it.copy(trackDetails = null, extractionStage = nextStage)
+        }
     }
 
     fun downloadTrack(track: RemoteTrack, selectedFormat: AudioFormatOption? = null) {
@@ -947,9 +958,9 @@ class DiscoveryViewModel internal constructor(
                 it.copy(
                     resolvingTrackId = track.id,
                     extractionStage = if (track.resolutionState == TrackResolutionState.UNINSPECTED_CANDIDATE) {
-                        ExtractionStage.RESOLVING_MEDIA
+                        ExtractionStage.INSPECTING_MEDIA
                     } else {
-                        ExtractionStage.SEARCHING_SOURCES
+                        ExtractionStage.RESOLVING_STREAM
                     },
                     error = null,
                 )

@@ -93,8 +93,10 @@ class FsxPlaybackService : MediaSessionService() {
 
     private var persistJob: Job? = null
     private var remoteResolveJob: Job? = null
+    private var remotePlaybackVerifyJob: Job? = null
     private val resolveGeneration = AtomicLong(0L)
     private val retriedExpiredKeys = Collections.synchronizedSet(mutableSetOf<String>())
+    private val verifiedRemotePlaybackKeys = Collections.synchronizedSet(mutableSetOf<String>())
     private var lastRecordedPlaySongId: Long = -1L
 
     companion object {
@@ -176,6 +178,7 @@ class FsxPlaybackService : MediaSessionService() {
 
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                remotePlaybackVerifyJob?.cancel()
                 val index = player.currentMediaItemIndex
                 if (index >= 0) {
                     queueManager.setCurrentIndex(index)
@@ -194,6 +197,9 @@ class FsxPlaybackService : MediaSessionService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     _playbackError.value = null
+                    if (player.isPlaying) {
+                        scheduleRemotePlaybackVerification()
+                    }
                 }
                 persistDebounced()
             }
@@ -201,6 +207,11 @@ class FsxPlaybackService : MediaSessionService() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
                     recordPlayIfStarted(player.currentMediaItem)
+                    if (player.playbackState == Player.STATE_READY) {
+                        scheduleRemotePlaybackVerification()
+                    }
+                } else {
+                    remotePlaybackVerifyJob?.cancel()
                 }
                 persistDebounced()
             }
@@ -255,6 +266,10 @@ class FsxPlaybackService : MediaSessionService() {
                     append(": ${error.errorCodeName}")
                 }
                 Timber.e(error, "Playback error at index ${player.currentMediaItemIndex}")
+                remotePlaybackVerifyJob?.cancel()
+                if (currentSong?.isRemoteStream == true) {
+                    extractionAdapter.recordPlaybackOutcome(false, msg)
+                }
                 _playbackError.value = msg
                 _onlineStatus.value = _onlineStatus.value.copy(isResolving = false, errorMessage = msg)
 
@@ -331,6 +346,38 @@ class FsxPlaybackService : MediaSessionService() {
                 Timber.d("Restored ${activeSongs.size} songs at index $resolvedIndex pos=${state.currentPosition}")
             } catch (e: Exception) {
                 Timber.e(e, "Playback restore failed")
+            }
+        }
+    }
+
+    private fun scheduleRemotePlaybackVerification() {
+        val activeSong = queueManager.state.value.currentSong ?: return
+        if (!activeSong.isRemoteStream) return
+        val key = activeSong.remoteCacheKey ?: "${activeSong.title}:${activeSong.artist}"
+        if (key in verifiedRemotePlaybackKeys) return
+
+        remotePlaybackVerifyJob?.cancel()
+        val expectedGen = resolveGeneration.get()
+        val expectedIndex = player.currentMediaItemIndex
+        remotePlaybackVerifyJob = serviceScope.launch {
+            val startPos = player.currentPosition.coerceAtLeast(0L)
+            repeat(20) {
+                delay(200L)
+                if (resolveGeneration.get() != expectedGen) return@launch
+                if (player.currentMediaItemIndex != expectedIndex) return@launch
+                val cur = queueManager.state.value.currentSong ?: return@launch
+                if (!cur.isRemoteStream || (cur.remoteCacheKey ?: "${cur.title}:${cur.artist}") != key) return@launch
+                if (!player.isPlaying || player.playbackState != Player.STATE_READY) return@repeat
+                val nowPos = player.currentPosition
+                if (nowPos >= startPos + 150L) {
+                    if (verifiedRemotePlaybackKeys.add(key)) {
+                        extractionAdapter.recordPlaybackOutcome(
+                            verified = true,
+                            detail = "Media3 decoded & advanced playback for \"${cur.title}\" (${cur.sourcePlatform ?: cur.sourceProvider}, pos=${nowPos}ms)",
+                        )
+                    }
+                    return@launch
+                }
             }
         }
     }
@@ -452,6 +499,7 @@ class FsxPlaybackService : MediaSessionService() {
     override fun onDestroy() {
         persistJob?.cancel()
         remoteResolveJob?.cancel()
+        remotePlaybackVerifyJob?.cancel()
         val snapshot = captureStateSnapshot()
         if (snapshot != null) {
             persistScope.launch(NonCancellable) {
@@ -821,6 +869,7 @@ class FsxPlaybackService : MediaSessionService() {
                     }
                     is FsxResult.Error -> {
                         val msg = resolvedRes.userMessage()
+                        extractionAdapter.recordPlaybackOutcome(false, msg)
                         _playbackError.value = msg
                         _onlineStatus.value = OnlinePlaybackStatus(
                             isResolving = false,
@@ -836,6 +885,7 @@ class FsxPlaybackService : MediaSessionService() {
             } catch (e: Exception) {
                 if (myGen != resolveGeneration.get()) return@launch
                 val msg = "Online stream resolution failed: ${e.message ?: "network error"}"
+                extractionAdapter.recordPlaybackOutcome(false, msg)
                 _playbackError.value = msg
                 _onlineStatus.value = OnlinePlaybackStatus(
                     isResolving = false,

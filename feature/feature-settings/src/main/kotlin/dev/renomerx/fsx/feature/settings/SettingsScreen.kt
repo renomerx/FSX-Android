@@ -602,6 +602,14 @@ fun SettingsScreen(
                             color = FsxColors.TextTertiary,
                         )
                     }
+                    rt.networkDiagnosticSummary?.let { net ->
+                        Text(
+                            "Network & DNS: $net",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FsxColors.TextTertiary,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                     Text(
                         rt.statusMessage,
                         style = MaterialTheme.typography.bodySmall,
@@ -634,8 +642,11 @@ fun SettingsScreen(
                                 dev.renomerx.fsx.core.provider.ComponentCheckStatus.CHECKING -> Color(0xFF90CAF9)
                                 dev.renomerx.fsx.core.provider.ComponentCheckStatus.NOT_CHECKED -> FsxColors.TextTertiary
                             }
+                            val durationSuffix = if (check.durationMs != null && "${check.durationMs}ms" !in check.summary) {
+                                " (${check.durationMs}ms)"
+                            } else ""
                             Text(
-                                "${check.label}: ${check.status.name} — ${check.summary}${check.durationMs?.let { " (${it}ms)" }.orEmpty()}",
+                                "${check.label}: ${check.status.name} — ${check.summary}$durationSuffix",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = checkColor,
                             )
@@ -663,6 +674,12 @@ fun SettingsScreen(
                             ),
                         ) {
                             Text(if (uiState.isUpdatingRuntime) "Working…" else "Run Diagnostics", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.runFullEndToEndDiagnostics() },
+                            enabled = !uiState.isUpdatingRuntime,
+                        ) {
+                            Text("Run Full E2E Test", color = FsxColors.EmeraldAccent, fontSize = 12.sp)
                         }
                         OutlinedButton(
                             onClick = viewModel::updateExtractionRuntime,
