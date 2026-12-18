@@ -77,7 +77,7 @@ class TypeTubeRestClientTest {
             assertThat(result.value.tier).isEqualTo("premium")
             assertThat(result.value.plan).isEqualTo("monthly")
             assertThat(result.value.localBudget?.dailyRemaining).isEqualTo(749)
-            assertThat(result.value.serverDailyRemaining).isNull()
+            assertThat(result.value.localBudget?.serverDailyRemaining).isNull()
         } finally {
             client.close()
         }

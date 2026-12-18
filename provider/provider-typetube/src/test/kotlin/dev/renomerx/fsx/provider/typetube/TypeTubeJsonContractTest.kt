@@ -103,7 +103,7 @@ class TypeTubeJsonContractTest {
         assertThat(result.value.plan).isEqualTo("free")
         assertThat(result.value.scopes).containsExactly("music:read")
         assertThat(result.value.localBudget?.dailyRemaining).isEqualTo(749)
-        assertThat(result.value.serverDailyRemaining).isNull()
+        assertThat(result.value.localBudget?.serverDailyRemaining).isNull()
         assertThat(result.value.serverDailyQuotaDetailsUnmapped).isTrue()
     }
 
