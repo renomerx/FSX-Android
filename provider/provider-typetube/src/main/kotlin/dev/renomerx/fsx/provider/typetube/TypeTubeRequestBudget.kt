@@ -64,7 +64,7 @@ class TypeTubeRequestBudget private constructor(
 
     private val mutex = Mutex()
 
-    suspend fun reserveRequest(): TypeTubeBudgetDecision = mutex.withLock {
+    internal suspend fun reserveRequest(): TypeTubeBudgetDecision = mutex.withLock {
         val now = clock()
         var state = withContext(Dispatchers.IO) { store.load() } ?: TypeTubeBudgetState()
         val lastObserved = state.lastObservedAtMs
