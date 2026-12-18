@@ -25,7 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import timber.log.Timber
@@ -37,7 +37,7 @@ import javax.inject.Singleton
 
 /** Canonicalize URLs the same way OkHttp does so provider redirect policy cannot miss on case/default-port changes. */
 internal fun canonicalStreamUrlKey(rawUrl: String): String =
-    runCatching { HttpUrl.get(rawUrl).toString() }.getOrDefault(rawUrl)
+    runCatching { rawUrl.toHttpUrl().toString() }.getOrDefault(rawUrl)
 
 /**
  * Thread-safe LRU cache evictor for Media3 [SimpleCache] whose [maxBytes] limit can
