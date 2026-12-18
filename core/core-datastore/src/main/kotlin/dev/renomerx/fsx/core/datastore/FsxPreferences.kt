@@ -110,6 +110,10 @@ interface FsxPreferences {
     val jamendoClientId: Flow<String>
     suspend fun setJamendoClientId(clientId: String)
 
+    /** Experimental TypeTube provider opt-in; defaults to false. Credentials live elsewhere. */
+    val typeTubeEnabled: Flow<Boolean>
+    suspend fun setTypeTubeEnabled(enabled: Boolean)
+
     val maxConcurrentDownloads: Flow<Int>
     suspend fun setMaxConcurrentDownloads(count: Int)
 

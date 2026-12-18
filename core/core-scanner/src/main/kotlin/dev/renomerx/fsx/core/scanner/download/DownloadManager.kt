@@ -106,7 +106,8 @@ class DownloadManager @Inject constructor(
         downloadJobDao.getActiveJobs()
 
     override suspend fun queueDownload(request: DownloadRequest): FsxResult<String> {
-        when (val urlCheck = UrlSecurityValidator.validate(request.downloadUrl)) {
+        val isTypeTubeRequest = ProviderType.fromStoredName(request.providerName) == ProviderType.TYPE_TUBE
+        when (val urlCheck = validateDownloadUrlForProvider(request.providerName, request.downloadUrl)) {
             is FsxResult.Error -> return urlCheck
             is FsxResult.Loading -> return FsxResult.Error("Invalid URL", code = ErrorCode.INVALID_URL)
             is FsxResult.Success -> Unit
@@ -179,13 +180,12 @@ class DownloadManager @Inject constructor(
             prefContainer == "OPUS" -> "CONVERT_OPUS"
             else -> "PRESERVE_ORIGINAL"
         }
-        val backend = request.executionBackend ?: if (
-            request.providerName == ProviderType.EXTRACTOR.name ||
-            SpotifyLinkParser.parse(request.downloadUrl) is ExternalTrackIdentifier.SupportedMediaUrl
-        ) {
-            "YTDLP_EXTRACTOR"
-        } else {
-            "HTTP"
+        val backend = when {
+            isTypeTubeRequest -> "HTTP"
+            request.executionBackend != null -> request.executionBackend
+            ProviderType.fromStoredName(request.providerName) == ProviderType.EXTRACTOR ||
+                SpotifyLinkParser.parse(request.downloadUrl) is ExternalTrackIdentifier.SupportedMediaUrl -> "YTDLP_EXTRACTOR"
+            else -> "HTTP"
         }
 
         downloadJobDao.insert(
@@ -291,7 +291,7 @@ class DownloadManager @Inject constructor(
 
         val url = job.sourceUrl
             ?: return FsxResult.Error("No source URL recorded for retry", code = ErrorCode.INVALID_URL)
-        val urlCheck = UrlSecurityValidator.validate(url)
+        val urlCheck = validateDownloadUrlForProvider(job.provider, url)
         if (urlCheck is FsxResult.Error) return urlCheck
 
         val now = System.currentTimeMillis()

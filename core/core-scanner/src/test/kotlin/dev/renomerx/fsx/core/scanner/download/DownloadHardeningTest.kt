@@ -38,20 +38,56 @@ class DownloadHardeningTest {
     }
 
     @Nested
+    inner class AcquisitionRouting {
+        @Test
+        fun `TypeTube direct downloads stay on HTTP and keep a bounded refresh query`() {
+            val mediaPage = "https://music.youtube.com/watch?v=track123"
+
+            assertThat(shouldUseExtractorForDownload("TYPE_TUBE", "HTTP", mediaPage)).isFalse()
+            assertThat(shouldUseExtractorForDownload("TYPE_TUBE", "YTDLP_EXTRACTOR", mediaPage)).isFalse()
+            assertThat(shouldUseExtractorForDownload("ARCHIVE_ORG", "HTTP", mediaPage)).isTrue()
+            assertThat(shouldUseExtractorForDownload("ARCHIVE_ORG", "YTDLP_EXTRACTOR", "https://cdn.example/audio.mp3"))
+                .isTrue()
+            assertThat(validateDownloadUrlForProvider("TYPE_TUBE", "https://cdn.example/audio.webm?signature=ok"))
+                .isInstanceOf(FsxResult.Success::class.java)
+            assertThat(validateDownloadUrlForProvider("TYPE_TUBE", "https://cdn.example:8443/audio.webm"))
+                .isInstanceOf(FsxResult.Error::class.java)
+            assertThat(validateDownloadUrlForProvider("ARCHIVE_ORG", "https://cdn.example:8443/audio.webm"))
+                .isInstanceOf(FsxResult.Success::class.java)
+            assertThat(validateDownloadUrlForProvider("TYPE_TUBE", "https://127.0.0.1/audio.webm"))
+                .isInstanceOf(FsxResult.Error::class.java)
+            assertThat(validateDownloadUrlForProvider("TYPE_TUBE", "http://cdn.example/audio.webm"))
+                .isInstanceOf(FsxResult.Error::class.java)
+            assertThat(typeTubeDownloadRefreshQuery("Tum Hi Ho", "Arijit Singh"))
+                .isEqualTo("Tum Hi Ho by Arijit Singh")
+            assertThat(typeTubeDownloadRefreshQuery("Tum Hi Ho", "Unknown Artist"))
+                .isEqualTo("Tum Hi Ho")
+            assertThat(typeTubeDownloadRefreshQuery("\u0000", "Unknown Artist")).isNull()
+            assertThat(typeTubeDownloadRefreshQuery("x".repeat(1_200), "Artist")).hasLength(1_000)
+        }
+    }
+
+    @Nested
     inner class ContainerVerification {
         @Test
         fun `detects valid ID3 MP3 FLAC and Ogg containers`() {
             val mp3Header = byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 0x04, 0x00)
             val flacHeader = byteArrayOf('f'.code.toByte(), 'L'.code.toByte(), 'a'.code.toByte(), 'C'.code.toByte(), 0x00)
             val oggHeader = "OggS\u0000\u0002...".encodeToByteArray()
+            val webmHeader = byteArrayOf(0x1A.toByte(), 0x45.toByte(), 0xDF.toByte(), 0xA3.toByte())
+            val aacHeader = byteArrayOf(0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x01.toByte())
 
             val mp3 = AudioFormatValidator.inspectBytes(mp3Header, "audio/mpeg") as FsxResult.Success
             val flac = AudioFormatValidator.inspectBytes(flacHeader, "application/octet-stream") as FsxResult.Success
             val ogg = AudioFormatValidator.inspectBytes(oggHeader, "audio/ogg") as FsxResult.Success
+            val webm = AudioFormatValidator.inspectBytes(webmHeader, "audio/webm") as FsxResult.Success
+            val aacp = AudioFormatValidator.inspectBytes(aacHeader, "audio/aacp") as FsxResult.Success
 
             assertThat(mp3.data.extension).isEqualTo("mp3")
             assertThat(flac.data.extension).isEqualTo("flac")
             assertThat(ogg.data.extension).isEqualTo("ogg")
+            assertThat(webm.data.extension).isEqualTo("webm")
+            assertThat(aacp.data.extension).isEqualTo("aac")
         }
 
         @Test

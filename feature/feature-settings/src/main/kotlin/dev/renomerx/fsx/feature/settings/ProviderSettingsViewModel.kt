@@ -27,6 +27,12 @@ import dev.renomerx.fsx.core.provider.RuntimeInitState
 import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingCapabilities
 import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingEngine
 import dev.renomerx.fsx.core.scanner.storage.FsxStorageManager
+import dev.renomerx.fsx.provider.typetube.TypeTubeAccountUiState
+import dev.renomerx.fsx.provider.typetube.TypeTubeApiResult
+import dev.renomerx.fsx.provider.typetube.TypeTubeCredentialStore
+import dev.renomerx.fsx.provider.typetube.TypeTubeProvider
+import dev.renomerx.fsx.provider.typetube.TypeTubeRedactor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +47,8 @@ data class ProviderSettingsUiState(
     val acquisitionMode: AcquisitionMode = AcquisitionMode.FSX_SMART_DOWNLOAD,
     val preferredProvider: ProviderType = ProviderType.FSX_PRECISION,
     val jamendoClientId: String = "",
+    val typeTubeEnabled: Boolean = false,
+    val typeTubeAccount: TypeTubeAccountUiState = TypeTubeAccountUiState(),
     val maxConcurrentDownloads: Int = 2,
     val wifiOnlyDownloads: Boolean = false,
     val autoRetryFailedDownloads: Boolean = true,
@@ -83,6 +91,8 @@ class ProviderSettingsViewModel @Inject constructor(
     private val storageManager: FsxStorageManager,
     private val extractionAdapter: PermittedExtractionAdapter,
     private val playbackCacheManager: PlaybackCacheManager,
+    private val typeTubeCredentialStore: TypeTubeCredentialStore,
+    private val typeTubeProvider: TypeTubeProvider,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ProviderSettingsUiState())
@@ -91,7 +101,52 @@ class ProviderSettingsViewModel @Inject constructor(
     init {
         observePreferences()
         observeRuntimeAndCache()
+        observeTypeTubeSettings()
         refreshProvidersAndStorage()
+    }
+
+    private fun observeTypeTubeSettings() {
+        viewModelScope.launch {
+            preferences.typeTubeEnabled.collect { enabled ->
+                typeTubeProvider.setFeatureEnabled(enabled)
+                val configured = typeTubeCredentialStore.hasCredentialHint()
+                _uiState.update {
+                    it.copy(
+                        typeTubeEnabled = enabled,
+                        typeTubeAccount = it.typeTubeAccount.copy(
+                            isConfigured = configured,
+                            connectionLabel = if (configured) "Key saved" else "Not configured",
+                        ),
+                    )
+                }
+                refreshProvidersAndStorage()
+            }
+        }
+        viewModelScope.launch {
+            typeTubeProvider.playbackDiagnostics.collect { diagnostics ->
+                _uiState.update { it.copy(typeTubeAccount = it.typeTubeAccount.copy(playbackDiagnostics = diagnostics)) }
+            }
+        }
+        viewModelScope.launch {
+            val budget = try {
+                typeTubeProvider.localBudgetSnapshot()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (budget != null) {
+                _uiState.update {
+                    it.copy(typeTubeAccount = it.typeTubeAccount.copy(
+                        minuteLimit = budget.minuteLimit,
+                        minuteRemaining = budget.minuteRemaining,
+                        minuteResetAfterSeconds = budget.minuteResetAfterSeconds,
+                        dailyLimit = budget.dailyLimit,
+                        localDailyRemaining = budget.dailyRemaining,
+                    ))
+                }
+            }
+        }
     }
 
     private fun observeRuntimeAndCache() {
@@ -254,6 +309,128 @@ class ProviderSettingsViewModel @Inject constructor(
             providerRegistry.reportSuccess(ProviderType.JAMENDO)
             refreshProvidersAndStorage()
             _uiState.update { it.copy(statusBanner = "Updated Jamendo client_id", errorBanner = null) }
+        }
+    }
+
+    fun setTypeTubeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setTypeTubeEnabled(enabled)
+            typeTubeProvider.setFeatureEnabled(enabled)
+            _uiState.update {
+                it.copy(
+                    typeTubeEnabled = enabled,
+                    statusBanner = if (enabled) {
+                        "TypeTube experimental discovery and direct-URL downloads enabled. Requests use the conservative local budget."
+                    } else {
+                        "TypeTube discovery disabled. Existing local music and other providers are unchanged."
+                    },
+                    errorBanner = null,
+                )
+            }
+            refreshProvidersAndStorage()
+        }
+    }
+
+    fun saveTypeTubeApiKey(rawKey: String) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { typeTubeCredentialStore.saveByokApiKey(rawKey) }
+                _uiState.update {
+                    it.copy(
+                        typeTubeAccount = it.typeTubeAccount.copy(
+                            isConfigured = true,
+                            isValidating = false,
+                            connectionLabel = "Key saved · not yet verified",
+                            message = "Encrypted locally; no network request was made.",
+                        ),
+                        statusBanner = "TypeTube API key saved in Android Keystore-backed no-backup storage.",
+                        errorBanner = null,
+                    )
+                }
+                refreshProvidersAndStorage()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        typeTubeAccount = it.typeTubeAccount.copy(isValidating = false),
+                        errorBanner = "TypeTube key could not be saved securely. Check the key text and device storage.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeTypeTubeApiKey() {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { typeTubeCredentialStore.removeCredential() }
+                _uiState.update {
+                    it.copy(
+                        typeTubeAccount = TypeTubeAccountUiState(),
+                        statusBanner = "Removed the encrypted TypeTube API key.",
+                        errorBanner = null,
+                    )
+                }
+                refreshProvidersAndStorage()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(errorBanner = "The saved TypeTube key could not be removed securely.") }
+            }
+        }
+    }
+
+    fun testTypeTubeConnection() {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    typeTubeAccount = it.typeTubeAccount.copy(isValidating = true, message = null),
+                    errorBanner = null,
+                )
+            }
+            when (val result = typeTubeProvider.probeQuota()) {
+                is TypeTubeApiResult.Success -> {
+                    val account = result.value
+                    val budget = account.localBudget
+                    _uiState.update {
+                        it.copy(
+                            typeTubeAccount = it.typeTubeAccount.copy(
+                                isConfigured = true,
+                                isValidating = false,
+                                connectionLabel = "Connected · ${account.tier ?: account.plan ?: "account verified"}",
+                                message = "TypeTube REST quota check succeeded. Server daily-quota fields remain unmapped; figures below are FSX local estimates.",
+                                tier = account.tier,
+                                plan = account.plan,
+                                accountStatus = account.status,
+                                scopes = account.scopes,
+                                minuteLimit = budget?.minuteLimit ?: it.typeTubeAccount.minuteLimit,
+                                minuteRemaining = budget?.minuteRemaining ?: it.typeTubeAccount.minuteRemaining,
+                                minuteResetAfterSeconds = budget?.minuteResetAfterSeconds,
+                                dailyLimit = budget?.dailyLimit ?: it.typeTubeAccount.dailyLimit,
+                                localDailyRemaining = budget?.dailyRemaining ?: it.typeTubeAccount.localDailyRemaining,
+                            ),
+                            statusBanner = "TypeTube key accepted for the quota route; account quota fields are not inferred.",
+                            errorBanner = null,
+                        )
+                    }
+                }
+                is TypeTubeApiResult.Failure -> {
+                    val safeMessage = TypeTubeRedactor.redact(result.error.message)
+                    _uiState.update {
+                        it.copy(
+                            typeTubeAccount = it.typeTubeAccount.copy(
+                                isConfigured = typeTubeCredentialStore.hasCredentialHint(),
+                                isValidating = false,
+                                connectionLabel = result.error.kind.name.replace('_', ' ').lowercase().replaceFirstChar { it.uppercase() },
+                                message = safeMessage,
+                            ),
+                            errorBanner = safeMessage,
+                        )
+                    }
+                }
+            }
+            refreshProvidersAndStorage()
         }
     }
 

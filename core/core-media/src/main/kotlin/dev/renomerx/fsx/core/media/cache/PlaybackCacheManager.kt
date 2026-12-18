@@ -25,15 +25,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import timber.log.Timber
 import java.io.File
-import java.util.Collections
 import java.util.TreeSet
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/** Canonicalize URLs the same way OkHttp does so provider redirect policy cannot miss on case/default-port changes. */
+internal fun canonicalStreamUrlKey(rawUrl: String): String =
+    runCatching { rawUrl.toHttpUrl().toString() }.getOrDefault(rawUrl)
 
 /**
  * Thread-safe LRU cache evictor for Media3 [SimpleCache] whose [maxBytes] limit can
@@ -102,9 +106,14 @@ class PlaybackCacheManager @Inject constructor(
     private val cacheDir = File(context.cacheDir, "fsx_media_cache")
     private val evictor = ConfigurableLruCacheEvictor(maxBytes = 512L * 1024L * 1024L)
 
+    private data class StreamRequestConfig(
+        val headers: Map<String, String> = emptyMap(),
+        val blockRedirects: Boolean = false,
+    )
+
     private val streamHeadersLock = Any()
-    private val streamHeadersByUrl = object : LinkedHashMap<String, Map<String, String>>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean =
+    private val streamRequestConfigByUrl = object : LinkedHashMap<String, StreamRequestConfig>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamRequestConfig>?): Boolean =
             size > 32
     }
 
@@ -116,17 +125,31 @@ class PlaybackCacheManager @Inject constructor(
             .followSslRedirects(true)
             .addInterceptor(Interceptor { chain ->
                 val req = chain.request()
-                val headers = lookupStreamHeaders(req.url.toString())
-                if (headers.isEmpty()) {
+                val config = lookupStreamRequestConfig(req.url.toString())
+                if (config?.headers.isNullOrEmpty()) {
                     chain.proceed(req)
                 } else {
                     val builder = req.newBuilder()
-                    headers.forEach { (name, value) ->
+                    config!!.headers.forEach { (name, value) ->
                         if (req.header(name) == null) {
                             builder.header(name, value)
                         }
                     }
                     chain.proceed(builder.build())
+                }
+            })
+            .addNetworkInterceptor(Interceptor { chain ->
+                val request = chain.request()
+                val blockRedirects = lookupStreamRequestConfig(request.url.toString())?.blockRedirects == true
+                val response = chain.proceed(request)
+                if (blockRedirects && response.code in 300..399) {
+                    response.newBuilder()
+                        .code(403)
+                        .message("Redirect blocked for experimental TypeTube media stream.")
+                        .removeHeader("Location")
+                        .build()
+                } else {
+                    response
                 }
             })
             .build()
@@ -190,8 +213,12 @@ class PlaybackCacheManager @Inject constructor(
         return runCatching { cache.isCached(cacheKey, 0L, expectedBytes) }.getOrDefault(false)
     }
 
-    fun registerStreamHeaders(streamUrl: String, headers: Map<String, String>) {
-        if (streamUrl.isBlank() || headers.isEmpty()) return
+    fun registerStreamHeaders(
+        streamUrl: String,
+        headers: Map<String, String>,
+        blockRedirects: Boolean = false,
+    ) {
+        if (streamUrl.isBlank() || (headers.isEmpty() && !blockRedirects)) return
         val allowed = setOf("user-agent", "referer", "origin", "accept", "accept-language")
         val sanitized = headers.entries
             .filter { (k, v) ->
@@ -200,16 +227,18 @@ class PlaybackCacheManager @Inject constructor(
                     v.none { ch -> ch == '\r' || ch == '\n' }
             }
             .associate { (k, v) -> k to v }
-        if (sanitized.isEmpty()) return
+        val streamUrlKey = canonicalStreamUrlKey(streamUrl)
         synchronized(streamHeadersLock) {
-            streamHeadersByUrl[streamUrl] = sanitized
+            val previous = streamRequestConfigByUrl[streamUrlKey]
+            streamRequestConfigByUrl[streamUrlKey] = StreamRequestConfig(
+                headers = previous?.headers.orEmpty() + sanitized,
+                blockRedirects = blockRedirects || previous?.blockRedirects == true,
+            )
         }
     }
 
-    private fun lookupStreamHeaders(requestUrl: String): Map<String, String> =
-        synchronized(streamHeadersLock) {
-            streamHeadersByUrl[requestUrl] ?: emptyMap()
-        }
+    private fun lookupStreamRequestConfig(requestUrl: String): StreamRequestConfig? =
+        synchronized(streamHeadersLock) { streamRequestConfigByUrl[canonicalStreamUrlKey(requestUrl)] }
 
     fun evictKey(cacheKey: String) {
         if (cacheKey.isBlank()) return

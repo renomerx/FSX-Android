@@ -89,6 +89,7 @@ dependencies {
     implementation(project(":provider:provider-itunes"))
     implementation(project(":provider:provider-archive"))
     implementation(project(":provider:provider-direct"))
+    implementation(project(":provider:provider-typetube"))
 
     implementation(libs.core.ktx)
     implementation(libs.appcompat)

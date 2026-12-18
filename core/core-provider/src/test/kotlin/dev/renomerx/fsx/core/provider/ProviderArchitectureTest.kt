@@ -211,6 +211,47 @@ class ProviderArchitectureTest {
         }
 
         @Test
+        fun `TypeTube direct audio provider enters discovery and user initiated download routing`() = runBlocking {
+            val typeTubeProvider = FakeMusicProvider(
+                providerType = ProviderType.TYPE_TUBE,
+                displayName = "TypeTube (experimental)",
+                supportsStream = true,
+                supportsDownload = true,
+                capabilities = ProviderCapabilities(setOf(
+                    ProviderCapability.SEARCH_TRACKS,
+                    ProviderCapability.STREAM,
+                    ProviderCapability.DOWNLOAD,
+                )),
+                searchHandler = { query ->
+                    val track = sampleTrack(
+                        id = "typetube:youtube-music:123",
+                        title = "Midnight City",
+                        artist = "M83",
+                        provider = ProviderType.TYPE_TUBE,
+                        canDownload = true,
+                        downloadUrl = "https://cdn.example.com/stream",
+                    ).copy(
+                        canStream = true,
+                        streamUrl = "https://cdn.example.com/stream",
+                        supportsOnlinePlayback = true,
+                        resolutionState = TrackResolutionState.DOWNLOAD_READY,
+                    )
+                    FsxResult.Success(RemoteSearchResults(listOf(track), provider = ProviderType.TYPE_TUBE, query = query))
+                },
+            )
+            val archive = FakeMusicProvider(ProviderType.ARCHIVE_ORG, "Archive.org")
+            val registry = ProviderRegistry(listOf(archive, typeTubeProvider))
+            val engine = FsxPrecisionMusicEngine(registry)
+
+            assertThat(registry.priorityRank(ProviderType.TYPE_TUBE))
+                .isLessThan(registry.priorityRank(ProviderType.ARCHIVE_ORG))
+            val discovered = engine.discover("Midnight City")
+            assertThat(discovered.tracks.map { it.provider }).contains(ProviderType.TYPE_TUBE)
+            assertThat(registry.resolveDownloadProviders().map { it.providerType })
+                .contains(ProviderType.TYPE_TUBE)
+        }
+
+        @Test
         fun `legacy SPOTIDOWN preference migrates cleanly to FSX_PRECISION`() {
             assertThat(ProviderType.fromStoredName("SPOTIDOWN")).isEqualTo(ProviderType.FSX_PRECISION)
             assertThat(ProviderType.fromStoredName("ITUNES")).isEqualTo(ProviderType.ITUNES_CATALOG)

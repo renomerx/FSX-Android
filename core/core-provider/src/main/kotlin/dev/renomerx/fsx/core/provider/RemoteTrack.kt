@@ -4,6 +4,8 @@
  */
 package dev.renomerx.fsx.core.provider
 
+import java.util.Locale
+
 enum class TrackResolutionState {
     IDENTIFIED_METADATA_ONLY,
     UNINSPECTED_CANDIDATE,
@@ -101,6 +103,7 @@ data class CanonicalRecording(
 )
 
 enum class ProviderType {
+    TYPE_TUBE,
     FSX_PRECISION,
     SPOTIFY,
     ITUNES_CATALOG,
@@ -112,7 +115,8 @@ enum class ProviderType {
     UNKNOWN;
 
     companion object {
-        fun fromStoredName(raw: String?): ProviderType = when (raw?.trim()?.uppercase()) {
+        fun fromStoredName(raw: String?): ProviderType = when (raw?.trim()?.uppercase(Locale.ROOT)) {
+            "TYPE_TUBE", "TYPETUBE" -> TYPE_TUBE
             "SPOTIDOWN", "FSX_PRECISION", "FSX_SMART", "FSX_SMART_DOWNLOAD" -> FSX_PRECISION
             "ITUNES", "ITUNES_CATALOG" -> ITUNES_CATALOG
             "SPOTIFY" -> SPOTIFY

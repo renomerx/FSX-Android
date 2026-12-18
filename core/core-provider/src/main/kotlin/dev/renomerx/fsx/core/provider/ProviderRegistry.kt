@@ -30,6 +30,7 @@ class ProviderRegistry(
 ) {
     companion object {
         val DEFAULT_PRIORITY_ORDER = listOf(
+            ProviderType.TYPE_TUBE,
             ProviderType.ARCHIVE_ORG,
             ProviderType.JAMENDO,
             ProviderType.DIRECT_URL,
@@ -78,6 +79,10 @@ class ProviderRegistry(
         val rankMap = priorityOrder.withIndex().associate { it.value to it.index }
         return providersByType.values.sortedBy { rankMap[it.providerType] ?: Int.MAX_VALUE }
     }
+
+    @Synchronized
+    fun priorityRank(type: ProviderType): Int =
+        priorityOrder.indexOf(type).takeIf { it >= 0 } ?: Int.MAX_VALUE
 
     @Synchronized
     fun reportSuccess(type: ProviderType) {

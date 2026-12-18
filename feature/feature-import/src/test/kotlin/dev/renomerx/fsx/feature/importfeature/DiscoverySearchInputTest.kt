@@ -130,6 +130,8 @@ class DiscoverySearchInputTest {
         override suspend fun setProviderEnabled(providerName: String, enabled: Boolean) {}
         override val jamendoClientId = flowOf("")
         override suspend fun setJamendoClientId(clientId: String) {}
+        override val typeTubeEnabled = flowOf(false)
+        override suspend fun setTypeTubeEnabled(enabled: Boolean) {}
         override val maxConcurrentDownloads = flowOf(2)
         override suspend fun setMaxConcurrentDownloads(count: Int) {}
         override val wifiOnlyDownloads = flowOf(false)

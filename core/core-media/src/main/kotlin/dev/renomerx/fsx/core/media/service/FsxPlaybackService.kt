@@ -42,6 +42,9 @@ import dev.renomerx.fsx.core.model.RepeatMode
 import dev.renomerx.fsx.core.model.ShuffleMode
 import dev.renomerx.fsx.core.model.Song
 import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
+import dev.renomerx.fsx.core.provider.ProviderPlaybackDiagnosticsSink
+import dev.renomerx.fsx.core.provider.ProviderType
+import dev.renomerx.fsx.core.provider.TypeTubeSourceUrlPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import java.util.Collections
@@ -84,6 +87,7 @@ class FsxPlaybackService : MediaSessionService() {
     @Inject lateinit var songDao: SongDao
     @Inject lateinit var playbackCacheManager: PlaybackCacheManager
     @Inject lateinit var extractionAdapter: PermittedExtractionAdapter
+    @Inject lateinit var providerPlaybackDiagnosticsSink: ProviderPlaybackDiagnosticsSink
     @Inject lateinit var preferences: FsxPreferences
 
     private lateinit var player: ExoPlayer
@@ -265,10 +269,19 @@ class FsxPlaybackService : MediaSessionService() {
                     if (!songTitle.isNullOrBlank()) append(" \"$songTitle\"")
                     append(": ${error.errorCodeName}")
                 }
-                Timber.e(error, "Playback error at index ${player.currentMediaItemIndex}")
+                val isTypeTubeSource = isTypeTubeProvider(currentSong?.sourceProvider)
+                if (isTypeTubeSource) {
+                    Timber.e("TypeTube Media3 playback failed at index ${player.currentMediaItemIndex}; error=${error.errorCodeName}")
+                } else {
+                    Timber.e(error, "Playback error at index ${player.currentMediaItemIndex}")
+                }
                 remotePlaybackVerifyJob?.cancel()
                 if (currentSong?.isRemoteStream == true) {
-                    extractionAdapter.recordPlaybackOutcome(false, msg)
+                    if (isTypeTubeSource) {
+                        providerPlaybackDiagnosticsSink.recordPlaybackOutcome(ProviderType.TYPE_TUBE, false, msg)
+                    } else {
+                        extractionAdapter.recordPlaybackOutcome(false, msg)
+                    }
                 }
                 _playbackError.value = msg
                 _onlineStatus.value = _onlineStatus.value.copy(isResolving = false, errorMessage = msg)
@@ -371,10 +384,12 @@ class FsxPlaybackService : MediaSessionService() {
                 val nowPos = player.currentPosition
                 if (nowPos >= startPos + 150L) {
                     if (verifiedRemotePlaybackKeys.add(key)) {
-                        extractionAdapter.recordPlaybackOutcome(
-                            verified = true,
-                            detail = "Media3 decoded & advanced playback for \"${cur.title}\" (${cur.sourcePlatform ?: cur.sourceProvider}, pos=${nowPos}ms)",
-                        )
+                        val detail = "Media3 decoded & advanced playback for \"${cur.title}\" (${cur.sourcePlatform ?: cur.sourceProvider}, pos=${nowPos}ms)"
+                        if (isTypeTubeProvider(cur.sourceProvider)) {
+                            providerPlaybackDiagnosticsSink.recordPlaybackOutcome(ProviderType.TYPE_TUBE, true, detail)
+                        } else {
+                            extractionAdapter.recordPlaybackOutcome(verified = true, detail = detail)
+                        }
                     }
                     return@launch
                 }
@@ -590,6 +605,7 @@ class FsxPlaybackService : MediaSessionService() {
 
                 CMD_PLAY_REMOTE_MEDIA -> {
                     val remoteSong = bundleToRemoteSong(args) ?: return ok()
+                    registerProviderStreamPolicy(remoteSong)
                     retriedExpiredKeys.remove(remoteSong.remoteCacheKey)
                     queueManager.setQueue(listOf(remoteSong), 0)
                     if (remoteSong.contentUri.startsWith("https://", true) && remoteSong.streamExtractorUrl.isNullOrBlank()) {
@@ -610,6 +626,7 @@ class FsxPlaybackService : MediaSessionService() {
 
                 CMD_ADD_REMOTE_NEXT -> {
                     val remoteSong = bundleToRemoteSong(args) ?: return ok()
+                    registerProviderStreamPolicy(remoteSong)
                     val insertAt = (player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount)
                     queueManager.addNext(remoteSong)
                     player.addMediaItem(insertAt, remoteSong.toMediaItem())
@@ -617,6 +634,7 @@ class FsxPlaybackService : MediaSessionService() {
 
                 CMD_ADD_REMOTE_TO_QUEUE -> {
                     val remoteSong = bundleToRemoteSong(args) ?: return ok()
+                    registerProviderStreamPolicy(remoteSong)
                     queueManager.addToQueue(remoteSong)
                     player.addMediaItem(remoteSong.toMediaItem())
                 }
@@ -706,6 +724,19 @@ class FsxPlaybackService : MediaSessionService() {
             Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
     }
 
+    private fun isTypeTubeProvider(providerName: String?): Boolean =
+        ProviderType.fromStoredName(providerName) == ProviderType.TYPE_TUBE
+
+    private fun registerProviderStreamPolicy(song: Song) {
+        if (isTypeTubeProvider(song.sourceProvider) && song.contentUri.isNotBlank()) {
+            playbackCacheManager.registerStreamHeaders(
+                streamUrl = song.contentUri,
+                headers = emptyMap(),
+                blockRedirects = true,
+            )
+        }
+    }
+
     private fun bundleToRemoteSong(args: Bundle): Song? {
         val canonicalId = args.getString(ARG_REMOTE_CANONICAL_ID)?.takeIf { it.isNotBlank() } ?: return null
         val title = args.getString(ARG_REMOTE_TITLE)?.takeIf { it.isNotBlank() } ?: "Unknown Title"
@@ -713,14 +744,28 @@ class FsxPlaybackService : MediaSessionService() {
         val album = args.getString(ARG_REMOTE_ALBUM)?.takeIf { it.isNotBlank() } ?: ""
         val artwork = args.getString(ARG_REMOTE_ARTWORK)?.takeIf { it.isNotBlank() }
         val duration = args.getLong(ARG_REMOTE_DURATION_MS, 0L).coerceAtLeast(0L)
-        val directStreamUrl = args.getString(ARG_REMOTE_STREAM_URL)?.takeIf { it.startsWith("https://", true) }.orEmpty()
-        val extractorTargetUrl = args.getString(ARG_REMOTE_EXTRACTOR_URL)?.takeIf { it.startsWith("https://", true) }
+        val providerInput = args.getString(ARG_REMOTE_PROVIDER)?.takeIf { it.isNotBlank() } ?: "EXTRACTOR"
+        val isTypeTubeSource = isTypeTubeProvider(providerInput)
+        val provider = if (isTypeTubeSource) ProviderType.TYPE_TUBE.name else providerInput
+        val requestedDirectStreamUrl = args.getString(ARG_REMOTE_STREAM_URL)
+            ?.takeIf { it.startsWith("https://", true) }
+            .orEmpty()
+        val extractorTargetUrl = if (isTypeTubeSource) {
+            null // TypeTube playback uses only the validated direct audio URL; there is no extractor fallback.
+        } else {
+            args.getString(ARG_REMOTE_EXTRACTOR_URL)?.takeIf { it.startsWith("https://", true) }
+        }
         val formatId = args.getString(ARG_REMOTE_FORMAT_ID)?.takeIf { it.isNotBlank() }
         val mime = args.getString(ARG_REMOTE_MIME)?.takeIf { it.isNotBlank() }
         val platform = args.getString(ARG_REMOTE_PLATFORM)?.takeIf { it.isNotBlank() }
-        val provider = args.getString(ARG_REMOTE_PROVIDER)?.takeIf { it.isNotBlank() } ?: "EXTRACTOR"
+        val directStreamUrl = if (isTypeTubeSource) {
+            TypeTubeSourceUrlPolicy.validateHttpsPublic(requestedDirectStreamUrl).orEmpty()
+        } else {
+            requestedDirectStreamUrl
+        }
         val sourceTrackId = args.getString(ARG_REMOTE_TRACK_ID)?.takeIf { it.isNotBlank() }
         val isrc = args.getString(ARG_REMOTE_ISRC)?.takeIf { it.isNotBlank() }
+        if (isTypeTubeSource && directStreamUrl.isBlank()) return null
         if (directStreamUrl.isBlank() && extractorTargetUrl.isNullOrBlank()) return null
 
         val stableNegativeId = -(abs(canonicalId.hashCode().toLong()).coerceAtLeast(10_000L))

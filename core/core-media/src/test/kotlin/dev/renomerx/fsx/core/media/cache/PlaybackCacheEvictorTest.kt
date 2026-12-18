@@ -15,6 +15,14 @@ import org.junit.jupiter.api.Test
 class PlaybackCacheEvictorTest {
 
     @Test
+    fun `stream URL policy keys match OkHttp canonicalization`() {
+        val registered = canonicalStreamUrlKey("HTTPS://CDN.EXAMPLE:443/audio?sig=abc")
+        val request = canonicalStreamUrlKey("https://cdn.example/audio?sig=abc")
+
+        assertThat(registered).isEqualTo(request)
+    }
+
+    @Test
     fun `dynamic LRU cache evicts oldest spans when cap is exceeded`() {
         val evictor = ConfigurableLruCacheEvictor(maxBytes = 1000L)
         val cache = mockk<Cache>(relaxed = true)
