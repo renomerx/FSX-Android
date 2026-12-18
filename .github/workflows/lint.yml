@@ -36,7 +36,7 @@ jobs:
           ./gradlew --version --no-daemon
 
       - name: Run Android Lint
-        run: ./gradlew lintDebug --no-daemon --stacktrace
+        run: bash .github/scripts/gradle-with-diagnostics.sh lintDebug
 
       - name: Upload lint reports
         if: always()
