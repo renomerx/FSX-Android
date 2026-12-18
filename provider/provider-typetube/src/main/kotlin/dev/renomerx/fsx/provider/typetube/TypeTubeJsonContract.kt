@@ -205,4 +205,3 @@ internal object TypeTubeJsonContract {
     private const val MAX_ARTISTS = 32
     private const val MAX_SCOPES = 64
 }
-
