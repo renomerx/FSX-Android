@@ -17,6 +17,7 @@ import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
 import dev.renomerx.fsx.core.provider.ProviderRegistry
 import dev.renomerx.fsx.core.provider.ProviderType
 import dev.renomerx.fsx.provider.jamendo.JamendoProvider
+import dev.renomerx.fsx.provider.typetube.TypeTubeProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +46,7 @@ object ProviderRegistryModule {
         preferences: FsxPreferences,
         holder: RuntimeProviderPreferencesHolder,
         jamendoProvider: JamendoProvider,
+        typeTubeProvider: TypeTubeProvider,
     ): ProviderRegistry {
         val registry = ProviderRegistry(providers.toList())
         jamendoProvider.setClientIdProvider { holder.jamendoClientId }
@@ -56,8 +58,10 @@ object ProviderRegistryModule {
                 preferences.jamendoClientId,
                 preferences.preferredProvider,
                 preferences.disabledProviders,
-            ) { jamendoId, preferredName, disabledNames ->
+                preferences.typeTubeEnabled,
+            ) { jamendoId, preferredName, disabledNames, typeTubeEnabled ->
                 holder.jamendoClientId = jamendoId
+                typeTubeProvider.setFeatureEnabled(typeTubeEnabled)
                 val prefType = ProviderType.fromStoredName(preferredName)
                 registry.setPreferredProvider(prefType)
                 ProviderType.entries.forEach { pType ->

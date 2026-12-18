@@ -173,7 +173,7 @@ class FsxPrecisionMusicEngine(
 
         val trimmedQuery = rawQuery.trim()
         val searchDownloadableProviders = registry.resolveSearchProviders(effectiveFilter)
-            .filter { it.supportsDownload && it.supportsSearch }
+            .filter { (it.supportsDownload || it.supportsStream) && it.supportsSearch }
 
         val shouldQueryCatalog = catalogSource != null &&
             mode != FsxEngineMode.ARCHIVE_ORG_ONLY &&
@@ -245,7 +245,9 @@ class FsxPrecisionMusicEngine(
                                     errors[provider.providerType] = FsxResult.Error(warn, code = ErrorCode.RATE_LIMITED)
                                 }
                                 downloadableByProvider[provider.providerType] =
-                                    r.data.tracks.filter { it.canDownload && !it.isPreviewOnly }
+                                    r.data.tracks.filter {
+                                        (it.canDownload || (it.canStream && it.supportsOnlinePlayback)) && !it.isPreviewOnly
+                                    }
                             }
                         }
                         is FsxResult.Error -> {
@@ -447,7 +449,7 @@ class FsxPrecisionMusicEngine(
     ): CompositeSearchResults = coroutineScope {
         val errors = mutableMapOf<ProviderType, FsxResult.Error>()
         val searchDownloadableProviders = registry.resolveSearchProviders(providerFilter)
-            .filter { it.supportsDownload && it.supportsSearch }
+            .filter { (it.supportsDownload || it.supportsStream) && it.supportsSearch }
 
         val shouldQueryCatalog = catalogSource != null &&
             mode != FsxEngineMode.ARCHIVE_ORG_ONLY &&
@@ -501,7 +503,9 @@ class FsxPrecisionMusicEngine(
                     r.data.warningMessage?.takeIf { it.isNotBlank() }?.let { warn ->
                         errors[type] = FsxResult.Error(warn, code = ErrorCode.RATE_LIMITED)
                     }
-                    r.data.tracks.filter { it.canDownload && !it.isPreviewOnly }
+                    r.data.tracks.filter {
+                        (it.canDownload || (it.canStream && it.supportsOnlinePlayback)) && !it.isPreviewOnly
+                    }
                 }
                 is FsxResult.Error -> {
                     registry.reportFailure(type, r.code, r.message, r.retryAfterSeconds)
@@ -976,17 +980,20 @@ class FsxPrecisionMusicEngine(
                     else -> 0
                 }
             }
+                .thenByDescending { it.provider == ProviderType.TYPE_TUBE && it.canStream }
                 .thenByDescending { track ->
                     when {
                         track.resolutionState == TrackResolutionState.UNAVAILABLE -> 0
                         track.canDownload && !track.isPreviewOnly -> 4
-                        track.resolutionState == TrackResolutionState.UNINSPECTED_CANDIDATE -> 3
+                        track.canStream && track.supportsOnlinePlayback && !track.isPreviewOnly -> 3
+                        track.resolutionState == TrackResolutionState.UNINSPECTED_CANDIDATE -> 2
                         track.provider == ProviderType.ITUNES_CATALOG ||
                             track.provider == ProviderType.SPOTIFY -> 2
                         else -> 1
                     }
                 }
                 .thenByDescending { computeQueryRelevanceScore(query, it) }
+                .thenBy { registry.priorityRank(it.provider) }
                 .thenByDescending { !it.artworkUrl.isNullOrBlank() }
         )
     }

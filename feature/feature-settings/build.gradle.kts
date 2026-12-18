@@ -22,6 +22,7 @@ dependencies {
     implementation(project(":core:core-media"))
     implementation(project(":core:core-provider"))
     implementation(project(":core:core-scanner"))
+    implementation(project(":provider:provider-typetube"))
     implementation(platform(libs.compose.bom))
     implementation(libs.bundles.compose)
     implementation(libs.hilt.android)

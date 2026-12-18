@@ -63,6 +63,7 @@ class FsxPreferencesImpl @Inject constructor(
         val PREF_PROVIDER    = stringPreferencesKey("preferred_provider")
         val DISABLED_PROV    = stringSetPreferencesKey("disabled_providers")
         val JAMENDO_ID       = stringPreferencesKey("jamendo_client_id")
+        val TYPE_TUBE_ENABLED = booleanPreferencesKey("type_tube_enabled")
         val MAX_CONCURRENT   = intPreferencesKey("max_concurrent_downloads")
         val WIFI_ONLY        = booleanPreferencesKey("wifi_only_downloads")
         val AUTO_RETRY       = booleanPreferencesKey("auto_retry_failed_downloads")
@@ -250,6 +251,11 @@ class FsxPreferencesImpl @Inject constructor(
     override val jamendoClientId = ds.data.map { it[K.JAMENDO_ID] ?: "" }
     override suspend fun setJamendoClientId(clientId: String) {
         ds.edit { it[K.JAMENDO_ID] = clientId.trim() }
+    }
+
+    override val typeTubeEnabled = ds.data.map { it[K.TYPE_TUBE_ENABLED] ?: false }
+    override suspend fun setTypeTubeEnabled(enabled: Boolean) {
+        ds.edit { it[K.TYPE_TUBE_ENABLED] = enabled }
     }
 
     override val maxConcurrentDownloads = ds.data.map { it[K.MAX_CONCURRENT] ?: 2 }

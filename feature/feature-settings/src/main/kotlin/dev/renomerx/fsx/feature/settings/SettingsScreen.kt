@@ -50,6 +50,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -92,6 +94,7 @@ fun SettingsScreen(
     var jamendoDraft by remember(uiState.jamendoClientId) {
         mutableStateOf(uiState.jamendoClientId)
     }
+    var typeTubeDraft by remember { mutableStateOf("") }
 
     Column(
         modifier = modifier
@@ -711,7 +714,112 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. Jamendo Optional License Key
+            // Experimental TypeTube BYOK: deliberately opt-in; downloads use only returned direct HTTPS audio URLs.
+            item {
+                SettingsCard(title = "TypeTube (Experimental)", icon = Icons.Filled.Settings) {
+                    Text(
+                        "Optional TypeTube-first discovery via the published v4 SDK REST mappings. Search text is sent over HTTPS to api.typetube.xyz. You can request downloads of the returned direct audio URL; only save media you have rights to download. FSX cannot verify licensing or server-side authorization, and live contract/device acceptance remain pending.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.TextSecondary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enable TypeTube discovery and downloads", color = Color.White, fontSize = 14.sp)
+                            Text("Off by default. Downloads are explicit user actions and use direct URLs only.", color = FsxColors.TextTertiary, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = uiState.typeTubeEnabled,
+                            onCheckedChange = viewModel::setTypeTubeEnabled,
+                            colors = SwitchDefaults.colors(checkedThumbColor = FsxColors.EmeraldAccent),
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = typeTubeDraft,
+                        onValueChange = { typeTubeDraft = it.take(4_096) },
+                        label = { Text("TypeTube API key (BYOK)", fontSize = 12.sp) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            focusedBorderColor = FsxColors.EmeraldAccent,
+                            unfocusedBorderColor = FsxColors.ControlDimmed,
+                        ),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            onClick = {
+                                viewModel.saveTypeTubeApiKey(typeTubeDraft)
+                                typeTubeDraft = ""
+                            },
+                            enabled = typeTubeDraft.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = FsxColors.CardSurface,
+                                contentColor = Color.White,
+                            ),
+                        ) { Text("Save encrypted key") }
+                        OutlinedButton(
+                            onClick = viewModel::testTypeTubeConnection,
+                            enabled = uiState.typeTubeAccount.isConfigured && !uiState.typeTubeAccount.isValidating,
+                        ) {
+                            if (uiState.typeTubeAccount.isValidating) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text("Test key / quota", color = FsxColors.EmeraldAccent)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::removeTypeTubeApiKey,
+                            enabled = uiState.typeTubeAccount.isConfigured,
+                        ) { Text("Remove key", color = FsxColors.Warning) }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "${uiState.typeTubeAccount.connectionLabel}${uiState.typeTubeAccount.tier?.let { " · tier $it" }.orEmpty()}${uiState.typeTubeAccount.plan?.let { " · plan $it" }.orEmpty()}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.TextPrimary,
+                    )
+                    uiState.typeTubeAccount.message?.let { message ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(message, style = MaterialTheme.typography.bodySmall, color = FsxColors.TextSecondary)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "FSX local budget only: ${uiState.typeTubeAccount.minuteRemaining}/${uiState.typeTubeAccount.minuteLimit} requests in the minute window; ${uiState.typeTubeAccount.localDailyRemaining}/${uiState.typeTubeAccount.dailyLimit} requests today. This is not a server quota report. Daily server fields are intentionally unmapped.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.TextTertiary,
+                    )
+                    if (uiState.typeTubeAccount.scopes.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Reported scopes: ${uiState.typeTubeAccount.scopes.joinToString()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FsxColors.TextTertiary,
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    val playback = uiState.typeTubeAccount.playbackDiagnostics
+                    Text(
+                        "TypeTube Media3 evidence: ${playback.lastOutcome ?: "not tested"} · ${playback.successfulCount} verified / ${playback.failedCount} failed",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FsxColors.TextTertiary,
+                    )
+                    playback.lastDetail?.let { detail ->
+                        Text(detail, style = MaterialTheme.typography.bodySmall, color = FsxColors.TextTertiary)
+                    }
+                }
+            }
+
+            // Jamendo Optional License Key
             item {
                 SettingsCard(title = "Jamendo Optional License Key", icon = Icons.Filled.Settings) {
                     Text(

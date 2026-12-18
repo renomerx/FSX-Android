@@ -104,6 +104,15 @@ interface AudioSourceProvider : MusicProvider {
         }
 
     suspend fun fetchFreshDownloadUrl(trackId: String): FsxResult<String> = getDownloadUrl(trackId)
+
+    /** Optional durable metadata for providers that must redo a bounded search after process death. */
+    suspend fun fetchFreshDownloadUrl(trackId: String, refreshQuery: String?): FsxResult<String> =
+        fetchFreshDownloadUrl(trackId)
+}
+
+/** Receives provider-scoped Media3 playback evidence without attributing it to yt-dlp. */
+interface ProviderPlaybackDiagnosticsSink {
+    fun recordPlaybackOutcome(provider: ProviderType, success: Boolean, detail: String)
 }
 
 /**

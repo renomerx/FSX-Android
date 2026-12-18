@@ -55,8 +55,24 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
+
+private fun audioMimeTypeForExtension(rawExtension: String?): String? {
+    val extension = rawExtension?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) ?: return null
+    return when (extension) {
+        "mp3" -> "audio/mpeg"
+        "flac" -> "audio/flac"
+        "m4a", "mp4" -> "audio/mp4"
+        "ogg" -> "audio/ogg"
+        "opus" -> "audio/opus"
+        "wav" -> "audio/wav"
+        "aac" -> "audio/aac"
+        "webm" -> "audio/webm"
+        else -> null
+    }
+}
 
 data class ProgrammaticTextEvent(
     val text: String,
@@ -660,7 +676,7 @@ class DiscoveryViewModel internal constructor(
                             selectedFormat = inspected.availableFormats.firstOrNull(),
                             isInspectingCandidate = false,
                             inspectionError = null,
-                            availabilityExplanation = if (inspected.canDownload) null else "Inspected source is stream-only or unavailable.",
+                            availabilityExplanation = if (inspected.canDownload) null else "Inspected source has no direct download URL or is unavailable.",
                         )
                     )
                 }
@@ -915,7 +931,7 @@ class DiscoveryViewModel internal constructor(
             directStreamUrl = streamUrl,
             extractorTargetUrl = extractorUrl,
             preferredFormatId = selectedFormat?.formatId ?: track.preferredFormatId,
-            mimeType = selectedFormat?.format?.let { "audio/$it" },
+            mimeType = audioMimeTypeForExtension(selectedFormat?.format ?: track.fileFormat),
             sourcePlatform = track.sourcePlatform ?: track.provider.name,
             providerName = track.provider.name,
             sourceTrackId = track.id,

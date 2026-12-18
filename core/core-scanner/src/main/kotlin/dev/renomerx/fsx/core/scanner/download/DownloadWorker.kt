@@ -35,11 +35,10 @@ import dev.renomerx.fsx.core.datastore.ArtworkQualityPreference
 import dev.renomerx.fsx.core.datastore.FsxPreferences
 import dev.renomerx.fsx.core.datastore.StorageOrganizationMode
 import dev.renomerx.fsx.core.provider.AudioSourceProvider
-import dev.renomerx.fsx.core.provider.ExternalTrackIdentifier
 import dev.renomerx.fsx.core.provider.PermittedExtractionAdapter
 import dev.renomerx.fsx.core.provider.ProviderRegistry
 import dev.renomerx.fsx.core.provider.ProviderType
-import dev.renomerx.fsx.core.provider.SpotifyLinkParser
+import dev.renomerx.fsx.core.provider.TypeTubeSourceUrlPolicy
 import dev.renomerx.fsx.core.provider.RuntimeInitState
 import dev.renomerx.fsx.core.scanner.metadata.AudioMetadataEngine
 import dev.renomerx.fsx.core.scanner.metadata.AudioProcessingEngine
@@ -200,7 +199,8 @@ class DownloadWorker(
             return Result.failure()
         }
 
-        when (val urlCheck = UrlSecurityValidator.validate(initialUrl)) {
+        val isTypeTubeDirectDownload = ProviderType.fromStoredName(job.provider) == ProviderType.TYPE_TUBE
+        when (val urlCheck = validateDownloadUrlForProvider(job.provider, initialUrl)) {
             is FsxResult.Error -> {
                 jobDao.updateStatus(
                     id = jobId,
@@ -249,9 +249,11 @@ class DownloadWorker(
             var deleteTempOnExit = true
             var urlRefreshTried = false
             try {
-                val useExtractor = (job.executionBackend == "YTDLP_EXTRACTOR") ||
-                    (job.provider == ProviderType.EXTRACTOR.name) ||
-                    (SpotifyLinkParser.parse(initialUrl) is ExternalTrackIdentifier.SupportedMediaUrl)
+                val useExtractor = shouldUseExtractorForDownload(
+                    providerName = job.provider,
+                    executionBackend = job.executionBackend,
+                    sourceUrl = initialUrl,
+                )
 
                 if (useExtractor) {
                     if (extractionAdapter == null) {
@@ -321,7 +323,17 @@ class DownloadWorker(
                                 locationHeader = response.headers[HttpHeaders.Location],
                             )
                             when (nextUrlResult) {
-                                is FsxResult.Success -> targetUrl = nextUrlResult.data
+                                is FsxResult.Success -> {
+                                    val nextUrl = if (isTypeTubeDirectDownload) {
+                                        TypeTubeSourceUrlPolicy.validateHttpsPublic(nextUrlResult.data)
+                                    } else {
+                                        nextUrlResult.data
+                                    }
+                                    targetUrl = nextUrl ?: throw DownloadWorkerException(
+                                        ErrorCode.INVALID_URL,
+                                        "TypeTube redirects must remain public HTTPS URLs on port 443.",
+                                    )
+                                }
                                 is FsxResult.Error -> throw DownloadWorkerException(ErrorCode.INVALID_URL, nextUrlResult.message)
                                 is FsxResult.Loading -> throw DownloadWorkerException(ErrorCode.INVALID_URL, "Redirect resolution failed")
                             }
@@ -329,14 +341,24 @@ class DownloadWorker(
                         }
 
                         // Handle expired authorized download URL by re-resolving once from source provider
-                        if ((status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden || status == HttpStatusCode.Gone) &&
+                        if ((status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden ||
+                                status == HttpStatusCode.NotFound || status == HttpStatusCode.Gone) &&
                             !urlRefreshTried &&
                             registry != null &&
                             !job.sourceTrackId.isNullOrBlank()
                         ) {
                             urlRefreshTried = true
-                            val freshUrl = tryRefreshSourceUrl(registry, job.provider, job.sourceTrackId!!)
-                            if (freshUrl != null && UrlSecurityValidator.validate(freshUrl) is FsxResult.Success) {
+                            val freshUrl = tryRefreshSourceUrl(
+                                registry = registry,
+                                providerName = job.provider,
+                                sourceTrackId = job.sourceTrackId!!,
+                                refreshQuery = if (isTypeTubeDirectDownload) {
+                                    typeTubeDownloadRefreshQuery(job.title, job.artist)
+                                } else null,
+                            )
+                            if (freshUrl != null &&
+                                validateDownloadUrlForProvider(job.provider, freshUrl) is FsxResult.Success
+                            ) {
                                 Timber.i("[$corrId] Re-resolved fresh download URL for ${job.title}")
                                 targetUrl = freshUrl
                                 redirectsRemaining = UrlSecurityValidator.MAX_REDIRECT_HOPS
@@ -469,11 +491,12 @@ class DownloadWorker(
         registry: ProviderRegistry,
         providerName: String,
         sourceTrackId: String,
+        refreshQuery: String?,
     ): String? {
-        val type = runCatching { ProviderType.valueOf(providerName.uppercase()) }.getOrNull() ?: return null
+        val type = ProviderType.fromStoredName(providerName).takeIf { it != ProviderType.UNKNOWN } ?: return null
         val provider = registry.getProvider(type) ?: return null
         val res = if (provider is AudioSourceProvider) {
-            provider.fetchFreshDownloadUrl(sourceTrackId)
+            provider.fetchFreshDownloadUrl(sourceTrackId, refreshQuery)
         } else {
             provider.getDownloadUrl(sourceTrackId)
         }

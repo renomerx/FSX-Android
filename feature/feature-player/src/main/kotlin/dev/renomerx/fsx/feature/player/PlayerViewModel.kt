@@ -37,7 +37,23 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import timber.log.Timber
+import java.util.Locale
 import javax.inject.Inject
+
+private fun audioFileExtensionFromMime(rawMimeType: String?): String? {
+    val mime = rawMimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) ?: return null
+    return when (mime) {
+        "audio/mpeg", "audio/mp3" -> "mp3"
+        "audio/flac", "audio/x-flac" -> "flac"
+        "audio/mp4", "audio/m4a", "audio/x-m4a" -> "m4a"
+        "audio/ogg" -> "ogg"
+        "audio/opus" -> "opus"
+        "audio/wav", "audio/x-wav", "audio/wave" -> "wav"
+        "audio/aac", "audio/aacp" -> "aac"
+        "audio/webm" -> "webm"
+        else -> null
+    }
+}
 
 data class PlayerUiState(
     val currentSong: Song? = null,
@@ -414,6 +430,7 @@ class PlayerViewModel @Inject constructor(
                         downloadUrl = targetUrl,
                         providerName = song.sourceProvider ?: "EXTRACTOR",
                         sourceTrackId = song.sourceTrackId,
+                        fileFormatHint = audioFileExtensionFromMime(song.remoteMimeType),
                         durationMs = song.duration.takeIf { it > 0L },
                         isrc = song.isrc,
                         executionBackend = backend,
